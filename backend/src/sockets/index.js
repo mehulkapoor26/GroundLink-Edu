@@ -15,7 +15,8 @@ export function configureSockets(io) {
     socket.on('group:join', async ({ code, name } = {}, acknowledge = () => { }) => {
       try {
         const normalized = String(code || '').toUpperCase();
-        const group = (await getStore()).groups.find(item => item.code === normalized);
+        const store = await getStore();
+        const group = store.groups.find(item => item.code === normalized);
         if (!group) return acknowledge({ ok: false, error: 'Group not found' });
         const memberName = String(name || 'Guest').trim().slice(0, 32) || 'Guest';
         const member = { id: socket.id, name: memberName, joinedAt: new Date().toISOString() };
@@ -28,8 +29,90 @@ export function configureSockets(io) {
         if (!presence.has(normalized)) presence.set(normalized, new Map());
         presence.get(normalized).set(socket.id, member);
         io.to(room(normalized)).emit('members:update', [...presence.get(normalized).values()]);
-        acknowledge({ ok: true, group, member });
+        const workspace = store.groupWorkspaces?.[normalized] || { checklist: [], polls: [], checklistUpdatedAt: 0, pollsUpdatedAt: 0 };
+        acknowledge({ ok: true, group, member, workspace: { ...workspace, groupCode: normalized } });
       } catch { acknowledge({ ok: false, error: 'Unable to join right now' }); }
+    });
+    socket.on('group:workspace:update', async (payload = {}, acknowledge = () => {}) => {
+      const groupCode = socket.data.groupCode;
+      const member = presence.get(groupCode)?.get(socket.id);
+      if (!groupCode || !member) return acknowledge({ ok: false, error: 'Join a group to update its checklist or polls' });
+
+      const cleanText = (value, max) => String(value || '').trim().slice(0, max);
+      const incomingChecklist = (Array.isArray(payload.checklist) ? payload.checklist : []).slice(0, 200).map(item => ({
+        id: cleanText(item.id, 100),
+        text: cleanText(item.text, 140),
+        createdBy: cleanText(item.createdBy, 32),
+        createdAt: cleanText(item.createdAt, 40),
+        completedBy: Array.isArray(item.completedBy) ? [...new Set(item.completedBy.map(name => cleanText(name, 32)).filter(Boolean))].slice(0, 100) : [],
+      })).filter(item => item.id && item.text);
+      const incomingPolls = (Array.isArray(payload.polls) ? payload.polls : []).slice(0, 100).map(poll => ({
+        id: cleanText(poll.id, 100),
+        question: cleanText(poll.question, 200),
+        options: (Array.isArray(poll.options) ? poll.options : []).slice(0, 10).map(option => ({ id: cleanText(option.id, 100), text: cleanText(option.text, 100) })).filter(option => option.id && option.text),
+        createdBy: cleanText(poll.createdBy, 32),
+        createdAt: cleanText(poll.createdAt, 40),
+        closed: !!poll.closed,
+        votes: poll.votes && typeof poll.votes === 'object' && !Array.isArray(poll.votes) ? poll.votes : {},
+      })).filter(poll => poll.id && poll.question && poll.options.length >= 2);
+      const checklistTime = Math.max(0, Number(payload.checklistUpdatedAt) || 0);
+      const pollsTime = Math.max(0, Number(payload.pollsUpdatedAt) || 0);
+
+      try {
+        const workspace = await updateStore(store => {
+          store.groupWorkspaces ||= {};
+          const current = store.groupWorkspaces[groupCode] || { checklist: [], polls: [], checklistUpdatedAt: 0, pollsUpdatedAt: 0 };
+          let checklist = current.checklist || [];
+          let savedChecklistTime = current.checklistUpdatedAt || 0;
+          if (checklistTime >= savedChecklistTime) {
+            const submitted = new Map(incomingChecklist.map(item => [item.id, item]));
+            const next = [];
+            for (const oldItem of checklist) {
+              const edited = submitted.get(oldItem.id);
+              if (!edited) {
+                if (oldItem.createdBy !== member.name) next.push(oldItem);
+                continue;
+              }
+              const completedBy = new Set(Array.isArray(oldItem.completedBy) ? oldItem.completedBy : []);
+              if (edited.completedBy.includes(member.name)) completedBy.add(member.name);
+              else completedBy.delete(member.name);
+              next.push({ ...oldItem, completedBy: [...completedBy] });
+              submitted.delete(oldItem.id);
+            }
+            for (const item of submitted.values()) next.push({ ...item, createdBy: member.name, completedBy: [] });
+            checklist = next;
+            savedChecklistTime = checklistTime;
+          }
+
+          let polls = current.polls || [];
+          let savedPollsTime = current.pollsUpdatedAt || 0;
+          if (pollsTime >= savedPollsTime) {
+            const submitted = new Map(incomingPolls.map(poll => [poll.id, poll]));
+            const next = [];
+            for (const oldPoll of polls) {
+              const edited = submitted.get(oldPoll.id);
+              if (!edited) {
+                if (oldPoll.createdBy !== member.name) next.push(oldPoll);
+                continue;
+              }
+              const votes = { ...(oldPoll.votes || {}) };
+              const votedOption = cleanText(edited.votes[member.name], 100);
+              if (oldPoll.options?.some(option => option.id === votedOption)) votes[member.name] = votedOption;
+              else delete votes[member.name];
+              next.push({ ...oldPoll, votes, closed: oldPoll.createdBy === member.name ? edited.closed : !!oldPoll.closed });
+              submitted.delete(oldPoll.id);
+            }
+            for (const poll of submitted.values()) next.push({ ...poll, createdBy: member.name, closed: false, votes: {} });
+            polls = next;
+            savedPollsTime = pollsTime;
+          }
+          store.groupWorkspaces[groupCode] = { checklist, polls, checklistUpdatedAt: savedChecklistTime, pollsUpdatedAt: savedPollsTime };
+          return store.groupWorkspaces[groupCode];
+        });
+        const update = { ...workspace, groupCode };
+        io.to(room(groupCode)).emit('group:workspace:updated', update);
+        acknowledge({ ok: true, workspace: update });
+      } catch { acknowledge({ ok: false, error: 'Group checklist or polls could not be saved' }); }
     });
     socket.on('message:send', async ({ text, clientId } = {}, acknowledge = () => { }) => {
       const groupCode = socket.data.groupCode;

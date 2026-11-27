@@ -67,8 +67,38 @@
 /* Clear, roomy layouts for the four main workspace screens. */
 .tab-subtitle{margin:6px 0 0;color:#9fac9f;font-size:12px;line-height:1.5;letter-spacing:0}
 .portal-card-grid,.rubric-grid,.rubric-edit-grid,.checklist-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.group-study-tools-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:20px}
+.group-study-card{min-width:0;padding:20px;border:1px solid #d8e0d8;border-radius:12px;background:#fff;color:#111827}
+.group-study-card .eyebrow{color:#526253}
+.group-study-card-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:14px}
+.group-study-card-heading h2{margin:4px 0 0;color:#111827;font-size:17px}
+.group-study-card-heading small,.group-study-note{color:#64748b;font-size:11px;line-height:1.45}
+.group-task-form,.poll-create-form{display:flex;flex-wrap:wrap;gap:8px}
+.group-task-form input,.poll-create-form input{min-width:0;min-height:38px;padding:0 10px;border:1px solid #cbd5d1;border-radius:6px;background:#fff;color:#111827;font:inherit;font-size:12px}
+.group-task-form input{flex:1 1 180px}
+.poll-create-form label{display:grid;flex:1 1 100%;gap:5px;color:#334155;font-size:11px;font-weight:700}
+.poll-create-form label>input,.poll-option-input input{width:100%}
+.poll-option-input{display:flex;gap:8px}
+.poll-option-input input{flex:1}
+.poll-add-option{margin-right:auto}
+.group-poll-list{display:grid;gap:10px;margin-top:16px}
+.group-poll-card{padding:13px;border:1px solid #dbe3df;border-radius:9px;background:#f8faf8}
+.group-poll-card .group-study-card-heading{align-items:center;margin-bottom:12px}
+.group-poll-card .group-study-card-heading strong{color:#111827;font-size:13px;line-height:1.4}
+.group-poll-card .group-study-card-heading small{display:block;margin-top:4px}
+.poll-owner-actions{display:flex;flex-wrap:wrap;gap:6px}
+.poll-owner-actions .button,.poll-option-input .button{height:32px;padding:0 9px;font-size:10px}
+.poll-results{display:grid;gap:11px}
+.poll-result{display:grid;gap:5px}
+.poll-vote-option{display:flex;justify-content:space-between;gap:8px;width:100%;padding:8px 10px;border:1px solid #d6dfd9;border-radius:6px;background:#fff;color:#1f2937;text-align:left;cursor:pointer}
+.poll-vote-option.selected{border-color:#5a8a42;background:#f0f7eb}
+.poll-vote-option:disabled{cursor:default}
+.poll-vote-option strong{white-space:nowrap;color:#334155;font-size:11px}
+.poll-bar{height:6px;overflow:hidden;border-radius:999px;background:#e2e8e4}
+.poll-bar span{display:block;height:100%;border-radius:inherit;background:#78a85c;transition:width .2s ease}
+.poll-result small{color:#64748b;font-size:10px;overflow-wrap:anywhere}
 .rubric-grid>article{padding:18px!important;border-radius:10px!important}
 .rubric-edit-grid{gap:12px}
 .vault-panel{color:#111827!important}
 .vault-panel .eyebrow{color:#526253}
-@media(max-width:760px){.portal-card-grid,.rubric-grid,.rubric-edit-grid,.checklist-grid{grid-template-columns:minmax(0,1fr)}.tab-subtitle{font-size:11px}}
+@media(max-width:760px){.portal-card-grid,.rubric-grid,.rubric-edit-grid,.checklist-grid,.group-study-tools-grid{grid-template-columns:minmax(0,1fr)}.tab-subtitle{font-size:11px}}

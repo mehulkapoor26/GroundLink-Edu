@@ -58,6 +58,8 @@ function mergeDoubts(current, incoming) {
   return [...byId.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 function loadChecklist(key = CHECKLIST_STORAGE_KEY) { try { const value = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
+function loadList(key) { try { const value = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
+function loadTimestamp(key) { try { return Number(localStorage.getItem(key)) || 0; } catch { return 0; } }
 function syncLabel(status) { return status === 'QUEUED_OFFLINE_GE_SYNC' ? 'Waiting offline' : status === 'LOCAL_DEMO' ? 'Sample' : status === 'SYNCED_GE_CLOUD' ? 'Synced' : 'Local'; }
 function roleLabel(role) { return role === 'TA / Lab Mentor' ? 'Teacher' : role === 'Faculty / Dean Admin' ? 'Dean' : role; }
 
@@ -94,8 +96,10 @@ export default function App() {
   const [rubricSaveMessage, setRubricSaveMessage] = useState('');
   const [personalChecklist, setPersonalChecklist] = useState(loadChecklist);
   const [personalChecklistInput, setPersonalChecklistInput] = useState('');
-  const [groupChecklistState, setGroupChecklistState] = useState({ key: '', items: [] });
+  const [groupWorkspaceState, setGroupWorkspaceState] = useState({ key: '', checklist: [], polls: [], checklistUpdatedAt: 0, pollsUpdatedAt: 0 });
   const [groupChecklistInput, setGroupChecklistInput] = useState('');
+  const [pollQuestion, setPollQuestion] = useState('');
+  const [pollOptions, setPollOptions] = useState(['', '']);
   const [sampleDataMessage, setSampleDataMessage] = useState('');
   const [doubts, setDoubts] = useState(readLocalDoubts);
   const [teacherDrafts, setTeacherDrafts] = useState({});
@@ -113,6 +117,7 @@ export default function App() {
   });
   const userName = useRef(currentUser);
   const joinedRef = useRef(false);
+  const applyGroupWorkspaceRef = useRef(null);
 
   useEffect(() => {
     try { localStorage.setItem('groundlink-ge-role', enterpriseRole); } catch { /* local role is a convenience; server RBAC remains authoritative */ }
@@ -344,6 +349,7 @@ export default function App() {
             sessionStorage.setItem('groundlink-name', result.member.name);
             userName.current = result.member.name;
             setCurrentUser(result.member.name);
+            if (result.workspace) applyGroupWorkspaceRef.current?.({ ...result.workspace, groupCode: group.code });
             syncAndPublish();
           } else {
             setJoinError(result?.error || 'Unable to join group');
@@ -367,6 +373,10 @@ export default function App() {
       if (message.groupCode !== group.code) return;
       setMessages(current => mergeMessages(current, [message]));
       cacheMessage(message).catch(() => {});
+    };
+
+    const onGroupWorkspace = workspace => {
+      if (workspace.groupCode === group.code) applyGroupWorkspaceRef.current?.(workspace);
     };
 
     const onMemberUpdate = list => {
@@ -394,6 +404,7 @@ export default function App() {
 
     socket.on('message:new',    onMessage);
     socket.on('file:shared', onFileShared);
+    socket.on('group:workspace:updated', onGroupWorkspace);
     socket.on('members:update', onMemberUpdate);
     socket.on('connect',        onConnect);
     socket.on('disconnect',     onDisconnect);
@@ -410,6 +421,7 @@ export default function App() {
       mounted = false;
       socket.off('message:new',    onMessage);
       socket.off('file:shared', onFileShared);
+      socket.off('group:workspace:updated', onGroupWorkspace);
       socket.off('members:update', onMemberUpdate);
       socket.off('connect',        onConnect);
       socket.off('disconnect',     onDisconnect);
@@ -536,19 +548,80 @@ export default function App() {
     }
   }
 
-  const groupChecklistKey = group ? `groundlink-study-checklist:group:${encodeURIComponent(group.code || group.id)}` : '';
-  const groupChecklist = groupChecklistKey
-    ? (groupChecklistState.key === groupChecklistKey ? groupChecklistState.items : loadChecklist(groupChecklistKey))
-    : [];
-  useEffect(() => { setGroupChecklistInput(''); }, [groupChecklistKey]);
+  const groupStorageId = group ? encodeURIComponent(group.code || group.id) : '';
+  const groupChecklistKey = groupStorageId ? `groundlink-study-checklist:group:${groupStorageId}` : '';
+  const groupPollsKey = groupStorageId ? `groundlink-group-polls:${groupStorageId}` : '';
+  const groupChecklistTimeKey = groupStorageId ? `groundlink-group-checklist-updated:${groupStorageId}` : '';
+  const groupPollsTimeKey = groupStorageId ? `groundlink-group-polls-updated:${groupStorageId}` : '';
+  const fallbackWorkspace = groupChecklistKey ? {
+    key: groupChecklistKey,
+    checklist: loadChecklist(groupChecklistKey),
+    polls: loadList(groupPollsKey),
+    checklistUpdatedAt: loadTimestamp(groupChecklistTimeKey),
+    pollsUpdatedAt: loadTimestamp(groupPollsTimeKey),
+  } : { key: '', checklist: [], polls: [], checklistUpdatedAt: 0, pollsUpdatedAt: 0 };
+  const groupWorkspace = groupWorkspaceState.key === groupChecklistKey ? groupWorkspaceState : fallbackWorkspace;
+  const groupChecklist = groupChecklistKey ? groupWorkspace.checklist.map(item => ({ ...item, createdBy: item.createdBy || currentUser, completedBy: Array.isArray(item.completedBy) ? item.completedBy : item.done ? [item.createdBy || currentUser] : [] })) : [];
+  const groupPolls = groupWorkspace.polls;
+  useEffect(() => { setGroupChecklistInput(''); setPollQuestion(''); setPollOptions(['', '']); }, [groupChecklistKey]);
+  function persistGroupWorkspace(workspace) {
+    try {
+      localStorage.setItem(groupChecklistKey, JSON.stringify(workspace.checklist));
+      localStorage.setItem(groupPollsKey, JSON.stringify(workspace.polls));
+      localStorage.setItem(groupChecklistTimeKey, String(workspace.checklistUpdatedAt || 0));
+      localStorage.setItem(groupPollsTimeKey, String(workspace.pollsUpdatedAt || 0));
+    } catch { /* Keep the current group workspace in memory if storage is full. */ }
+  }
+  function publishGroupWorkspace(workspace) {
+    if (!group || group.localOnly || !joinedRef.current || !socket.connected) return;
+    socket.emit('group:workspace:update', {
+      groupCode: group.code,
+      checklist: workspace.checklist,
+      polls: workspace.polls,
+      checklistUpdatedAt: workspace.checklistUpdatedAt,
+      pollsUpdatedAt: workspace.pollsUpdatedAt,
+    }, result => { if (result?.ok && result.workspace) applyGroupWorkspace(result.workspace); });
+  }
+  function applyGroupWorkspace(incoming) {
+    if (!incoming || !groupChecklistKey || String(incoming.groupCode || '').toUpperCase() !== String(group?.code || '').toUpperCase()) return;
+    const local = groupWorkspaceState.key === groupChecklistKey ? groupWorkspaceState : fallbackWorkspace;
+    const remoteChecklistTime = Number(incoming.checklistUpdatedAt) || 0;
+    const remotePollsTime = Number(incoming.pollsUpdatedAt) || 0;
+    const incomingChecklist = Array.isArray(incoming.checklist) ? incoming.checklist : [];
+    const incomingPolls = Array.isArray(incoming.polls) ? incoming.polls : [];
+    const localChecklistIsNewer = local.checklistUpdatedAt > remoteChecklistTime || (local.checklistUpdatedAt === remoteChecklistTime && local.checklist.length > 0 && incomingChecklist.length === 0);
+    const localPollsAreNewer = local.pollsUpdatedAt > remotePollsTime || (local.pollsUpdatedAt === remotePollsTime && local.polls.length > 0 && incomingPolls.length === 0);
+    const useRemoteChecklist = !localChecklistIsNewer;
+    const useRemotePolls = !localPollsAreNewer;
+    const merged = {
+      key: groupChecklistKey,
+      checklist: useRemoteChecklist ? incomingChecklist : local.checklist,
+      polls: useRemotePolls ? incomingPolls : local.polls,
+      checklistUpdatedAt: useRemoteChecklist ? remoteChecklistTime : local.checklistUpdatedAt,
+      pollsUpdatedAt: useRemotePolls ? remotePollsTime : local.pollsUpdatedAt,
+    };
+    setGroupWorkspaceState(merged);
+    persistGroupWorkspace(merged);
+    if (localChecklistIsNewer || localPollsAreNewer) publishGroupWorkspace(merged);
+  }
+  applyGroupWorkspaceRef.current = applyGroupWorkspace;
   function savePersonalChecklist(next) {
     setPersonalChecklist(next);
     try { localStorage.setItem(CHECKLIST_STORAGE_KEY, JSON.stringify(next)); } catch { /* keep tasks in memory for this session */ }
   }
   function saveGroupChecklist(next) {
     if (!groupChecklistKey) return;
-    setGroupChecklistState({ key: groupChecklistKey, items: next });
-    try { localStorage.setItem(groupChecklistKey, JSON.stringify(next)); } catch { /* keep tasks in memory for this session */ }
+    const workspace = { ...groupWorkspace, key: groupChecklistKey, checklist: next, checklistUpdatedAt: Date.now() };
+    setGroupWorkspaceState(workspace);
+    persistGroupWorkspace(workspace);
+    publishGroupWorkspace(workspace);
+  }
+  function saveGroupPolls(next) {
+    if (!groupChecklistKey) return;
+    const workspace = { ...groupWorkspace, key: groupChecklistKey, polls: next, pollsUpdatedAt: Date.now() };
+    setGroupWorkspaceState(workspace);
+    persistGroupWorkspace(workspace);
+    publishGroupWorkspace(workspace);
   }
   function addPersonalChecklistItem(event) {
     event.preventDefault();
@@ -561,11 +634,37 @@ export default function App() {
     event.preventDefault();
     const text = groupChecklistInput.trim();
     if (!text || !groupChecklistKey) return;
-    saveGroupChecklist([{ id: `group-task-${Date.now()}`, text, done: false }, ...groupChecklist]);
+    saveGroupChecklist([{ id: `group-task-${globalThis.crypto?.randomUUID?.() || Date.now()}`, text, createdBy: currentUser, createdAt: new Date().toISOString(), completedBy: [] }, ...groupChecklist]);
     setGroupChecklistInput('');
   }
-  function renderChecklistItems(items, saveItems, listName) {
-    return items.length ? <ul style={{ display: 'grid', gap: 8, padding: 0, margin: '14px 0 0', listStyle: 'none' }}>{items.map(task => <li key={task.id} style={{ display: 'flex', alignItems: 'center', gap: 9, padding: 9, border: '1px solid #e1e8df', borderRadius: 7 }}><input type="checkbox" aria-label={`Mark ${task.text} ${task.done ? 'not done' : 'done'}`} checked={task.done} onChange={() => saveItems(items.map(item => item.id === task.id ? { ...item, done: !item.done } : item))}/><span style={{ flex: 1, textDecoration: task.done ? 'line-through' : 'none', color: task.done ? '#829083' : '#344738' }}>{task.text}</span><button type="button" aria-label={`Remove ${task.text} from ${listName}`} onClick={() => saveItems(items.filter(item => item.id !== task.id))} style={{ border: 0, background: 'transparent', color: '#475569', cursor: 'pointer' }}>Remove</button></li>)}</ul> : <p style={{ color: '#64748b', fontSize: 11 }}>No tasks yet.</p>;
+  function createGroupPoll(event) {
+    event.preventDefault();
+    const question = pollQuestion.trim();
+    const options = pollOptions.map(text => text.trim()).filter(Boolean);
+    if (!question || options.length < 2) return;
+    const poll = { id: `poll-${globalThis.crypto?.randomUUID?.() || Date.now()}`, question, options: options.map((text, index) => ({ id: `option-${index}-${Date.now()}`, text })), createdBy: currentUser, createdAt: new Date().toISOString(), closed: false, votes: {} };
+    saveGroupPolls([poll, ...groupPolls]);
+    setPollQuestion('');
+    setPollOptions(['', '']);
+  }
+  function castPollVote(poll, optionId) {
+    if (poll.closed) return;
+    saveGroupPolls(groupPolls.map(item => item.id === poll.id ? { ...item, votes: { ...(item.votes || {}), [currentUser]: optionId } } : item));
+  }
+  function toggleGroupTask(task) {
+    const completedBy = Array.isArray(task.completedBy) ? task.completedBy : [];
+    const nextCompletedBy = completedBy.includes(currentUser)
+      ? completedBy.filter(name => name !== currentUser)
+      : [...completedBy, currentUser];
+    saveGroupChecklist(groupChecklist.map(item => item.id === task.id ? { ...item, completedBy: nextCompletedBy } : item));
+  }
+  function renderChecklistItems(items, saveItems, listName, { groupScoped = false } = {}) {
+    return items.length ? <ul style={{ display: 'grid', gap: 8, padding: 0, margin: '14px 0 0', listStyle: 'none' }}>{items.map(task => {
+      const completedBy = Array.isArray(task.completedBy) ? task.completedBy : task.done && task.createdBy === currentUser ? [currentUser] : [];
+      const checked = groupScoped ? completedBy.includes(currentUser) : !!task.done;
+      const canRemove = !groupScoped || !task.createdBy || task.createdBy === currentUser;
+      return <li key={task.id} style={{ display: 'flex', alignItems: 'center', gap: 9, padding: 9, border: '1px solid #e1e8df', borderRadius: 7 }}><input type="checkbox" aria-label={`Mark ${task.text} ${checked ? 'not done' : 'done'}`} checked={checked} onChange={() => groupScoped ? toggleGroupTask(task) : saveItems(items.map(item => item.id === task.id ? { ...item, done: !item.done } : item))}/><span style={{ flex: 1, textDecoration: checked ? 'line-through' : 'none', color: checked ? '#829083' : '#344738' }}>{task.text}{groupScoped && <small style={{ display: 'block', color: '#64748b', textDecoration: 'none' }}>Added by {task.createdBy || currentUser}</small>}</span>{canRemove && <button type="button" aria-label={`Remove ${task.text} from ${listName}`} onClick={() => saveItems(items.filter(item => item.id !== task.id))} style={{ border: 0, background: 'transparent', color: '#475569', cursor: 'pointer' }}>Remove</button>}</li>;
+    })}</ul> : <p style={{ color: '#64748b', fontSize: 11 }}>No tasks yet.</p>;
   }
 
   function loadSampleData() {
@@ -749,7 +848,7 @@ export default function App() {
               </article>
               <article style={{ padding: 20, border: '1px solid #d8e0d8', borderRadius: 12, background: '#fff', color: '#111827' }}>
                 <div className="eyebrow">SHARED WITH THIS GROUP</div><h2 style={{ margin: '4px 0 12px', color: '#111827' }}>Group Checklist</h2>
-                {groupChecklistKey ? <><form onSubmit={addGroupChecklistItem} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} style={{ ...toolInputStyle, flex: '1 1 220px' }}/><button type="submit" style={toolButtonStyle}>Add Task</button><button type="button" onClick={() => saveGroupChecklist([])} style={toolButtonStyle}>Clear Group</button></form>{renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Checklist')}</> : <p style={{ color: '#64748b', fontSize: 11 }}>Join or create a group to see its checklist.</p>}
+                {groupChecklistKey ? <><form onSubmit={addGroupChecklistItem} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} style={{ ...toolInputStyle, flex: '1 1 220px' }}/><button type="submit" style={toolButtonStyle}>Add Task</button><button type="button" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy !== currentUser))} style={toolButtonStyle}>Clear My Tasks</button></form><p className="group-study-note">You can check off anyone’s task. You can remove only your tasks.</p>{renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Checklist', { groupScoped: true })}</> : <p style={{ color: '#64748b', fontSize: 11 }}>Join or create a group to see its checklist.</p>}
               </article>
             </div>}
           </section>}
@@ -806,6 +905,37 @@ export default function App() {
                     <VoicePanel group={group} messages={messages} members={members} connection={connection} speakers={speakers} onVoiceSent={onVoiceSent} currentUser={currentUser} />
                   </div>
                 </section>
+                {enterpriseRole === 'Student' && <div className="group-study-tools-grid">
+                  <section aria-label="Group Checklist" className="group-study-card">
+                    <div className="group-study-card-heading"><div><div className="eyebrow">SHARED WITH THIS GROUP</div><h2>Group Checklist</h2></div><small>{group.name}</small></div>
+                    <form onSubmit={addGroupChecklistItem} className="group-task-form"><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} /><button type="submit" className="button button-primary">Add Task</button><button type="button" className="button button-secondary" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy !== currentUser))}>Clear My Tasks</button></form>
+                    <p className="group-study-note">You can check off anyone’s task. Only its creator can remove it.</p>
+                    {renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Checklist', { groupScoped: true })}
+                  </section>
+
+                  <section aria-label="Group Polls" className="group-study-card">
+                    <div className="group-study-card-heading"><div><div className="eyebrow">QUICK GROUP VOTE</div><h2>Create Poll</h2></div></div>
+                    <form onSubmit={createGroupPoll} className="poll-create-form">
+                      <label>Poll Question<input required maxLength={200} value={pollQuestion} onChange={event => setPollQuestion(event.target.value)} placeholder="What should we work on next?" /></label>
+                      {pollOptions.map((option, index) => <label key={`poll-option-${index}`}>Option {index + 1}<div className="poll-option-input"><input required maxLength={100} value={option} onChange={event => setPollOptions(current => current.map((item, itemIndex) => itemIndex === index ? event.target.value : item))} placeholder={`Option ${index + 1}`} />{pollOptions.length > 2 && <button type="button" className="button button-secondary" aria-label={`Remove option ${index + 1}`} onClick={() => setPollOptions(current => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>}</div></label>)}
+                      {pollOptions.length < 10 && <button type="button" className="button button-secondary poll-add-option" onClick={() => setPollOptions(current => [...current, ''])}>+ Add Option</button>}
+                      <button type="submit" className="button button-primary">Create Poll</button>
+                    </form>
+                    <div className="group-poll-list">{groupPolls.length ? groupPolls.map(poll => {
+                      const votes = poll.votes || {};
+                      const voters = Object.keys(votes);
+                      return <article key={poll.id} className="group-poll-card">
+                        <div className="group-study-card-heading"><div><strong>{poll.question}</strong><small>By {poll.createdBy} · {poll.closed ? 'Closed' : 'Open'}</small></div>{poll.createdBy === currentUser && <div className="poll-owner-actions">{!poll.closed && <button type="button" className="button button-secondary" onClick={() => saveGroupPolls(groupPolls.map(item => item.id === poll.id ? { ...item, closed: true } : item))}>Close Poll</button>}<button type="button" className="button button-secondary" onClick={() => saveGroupPolls(groupPolls.filter(item => item.id !== poll.id))}>Delete</button></div>}</div>
+                        <div className="poll-results">{poll.options.map(option => {
+                          const count = Object.values(votes).filter(votedOption => votedOption === option.id).length;
+                          const percent = voters.length ? Math.round(count / voters.length * 100) : 0;
+                          const selected = votes[currentUser] === option.id;
+                          return <div key={option.id} className="poll-result"><button type="button" aria-pressed={selected} disabled={poll.closed} onClick={() => castPollVote(poll, option.id)} className={`poll-vote-option ${selected ? 'selected' : ''}`}><span>{option.text}</span><strong>{count} · {percent}%</strong></button><div className="poll-bar"><span style={{ width: `${percent}%` }} /></div><small>Voted by: {Object.entries(votes).filter(([, votedOption]) => votedOption === option.id).map(([name]) => name).join(', ') || 'No one yet'}</small></div>;
+                        })}</div>
+                      </article>;
+                    }) : <p className="group-study-note">No polls yet. Create one for your group.</p>}</div>
+                  </section>
+                </div>}
               </>
             ) : isMessaging ? (
               <section aria-label="Study Pod Chat setup" style={{ maxWidth: 760, margin: '0 auto', padding: 24, border: '1px solid #d8e0d8', borderRadius: 14, background: '#fff' }}>
