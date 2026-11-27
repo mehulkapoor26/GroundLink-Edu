@@ -13,6 +13,7 @@ import TextToSpeech from '../voice-messages/TextToSpeech.jsx';
 import WalkieTalkie from '../voice-messages/WalkieTalkie.jsx';
 import SpeakingIndicator from '../voice-messages/SpeakingIndicator.jsx';
 import RadioMode from '../voice-messages/RadioMode.jsx';
+import { readEncryptedLocalRecord, writeEncryptedLocalRecord } from '../../services/offlineCrypto.js';
 
 const initials = name => name.split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
 const NAME_STORAGE_KEY = 'groundlink-display-name';
@@ -21,25 +22,26 @@ const FILES_STORAGE_KEY = groupCode => `groundlink-shared-files:${encodeURICompo
 const FILE_QUEUE_KEY = groupCode => `groundlink-file-outbox:${encodeURIComponent(groupCode)}`;
 const FILE_ACCEPT = '.pdf,.ppt,.pptx,.xls,.xlsx,.csv,.doc,.docx,.txt,image/*';
 
-function readList(key) { try { const data = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(data) ? data : []; } catch { return []; } }
-function saveLocalFile(groupCode, file) {
+function fileScope(groupCode) { return `files:${groupCode}`; }
+async function readList(key, groupCode) { try { const data = await readEncryptedLocalRecord(key, [], fileScope(groupCode)); return Array.isArray(data) ? data : []; } catch { return []; } }
+async function saveList(key, groupCode, list) { try { await writeEncryptedLocalRecord(key, list, fileScope(groupCode)); return true; } catch { return false; } }
+async function saveLocalFile(groupCode, file) {
   const key = FILES_STORAGE_KEY(groupCode);
-  const files = readList(key);
+  const files = await readList(key, groupCode);
   if (files.some(item => item.id === file.id)) return true;
   const usedBytes = files.reduce((sum, item) => sum + String(item.dataUrl || '').length, 0);
   if (usedBytes + file.dataUrl.length > 3_500_000) return false;
-  try { localStorage.setItem(key, JSON.stringify([...files, file])); return true; } catch { return false; }
+  return saveList(key, groupCode, [...files, file]);
 }
 function sendSharedFile(groupCode, file) {
   socket.timeout(5000).emit('file:share', file, (timeoutError, result) => {
     if (!timeoutError && result?.ok) {
-      try { localStorage.setItem(FILE_QUEUE_KEY(groupCode), JSON.stringify(readList(FILE_QUEUE_KEY(groupCode)).filter(item => item.id !== file.id))); } catch { /* Local copy stays saved. */ }
+      void readList(FILE_QUEUE_KEY(groupCode), groupCode).then(queue => saveList(FILE_QUEUE_KEY(groupCode), groupCode, queue.filter(item => item.id !== file.id)));
       return;
     }
-    try {
-      const queue = readList(FILE_QUEUE_KEY(groupCode));
-      if (!queue.some(item => item.id === file.id)) localStorage.setItem(FILE_QUEUE_KEY(groupCode), JSON.stringify([...queue, file]));
-    } catch { /* File remains in the local file list and chat state. */ }
+    void readList(FILE_QUEUE_KEY(groupCode), groupCode).then(queue => {
+      if (!queue.some(item => item.id === file.id)) return saveList(FILE_QUEUE_KEY(groupCode), groupCode, [...queue, file]);
+    });
   });
 }
 
@@ -67,15 +69,10 @@ export default function MessagePanel({
   const [nameInput, setNameInput] = useState(() => currentUser || loadSavedName());
   const [nameSavedNotice, setNameSavedNotice] = useState(false);
   const [error, setError] = useState('');
-  const [gnaniAvailable, setGnaniAvailable] = useState(false);
+  const gnaniAvailable = false;
   const bottom = useRef(null);
 
-  // Check Gnani (transcription / TTS) availability once per mount.
-  useEffect(() => {
-    fetch('/api/gnani/status').then(r => r.json())
-      .then(d => setGnaniAvailable(!!d.configured))
-      .catch(() => setGnaniAvailable(false));
-  }, []);
+  // Cloud speech services are intentionally disabled in offline-only mode.
 
   useEffect(() => {
     if (currentUser && currentUser !== displayName) {
@@ -90,12 +87,12 @@ export default function MessagePanel({
   }, [messages]);
 
   useEffect(() => {
-    messages.filter(message => message.type === 'file').forEach(message => saveLocalFile(group.code, message));
+    messages.filter(message => message.type === 'file').forEach(message => { void saveLocalFile(group.code, message); });
   }, [messages, group.code]);
 
   useEffect(() => {
-    const flush = () => {
-      const queue = readList(FILE_QUEUE_KEY(group.code));
+    const flush = async () => {
+      const queue = await readList(FILE_QUEUE_KEY(group.code), group.code);
       for (const file of queue) sendSharedFile(group.code, file);
     };
     socket.on('connect', flush);
@@ -110,16 +107,16 @@ export default function MessagePanel({
     if (file.size > FILE_LIMIT_BYTES) { setError('Choose a file smaller than 500 KB for offline sharing.'); return; }
     const reader = new FileReader();
     reader.onerror = () => setError('This file could not be read.');
-    reader.onload = () => {
+    reader.onload = async () => {
       const record = { id: globalThis.crypto?.randomUUID?.() || `file-${Date.now()}-${Math.random().toString(36).slice(2)}`, type: 'file', groupCode: group.code, sender: activeUser || 'Student', fileName: file.name, mimeType: file.type || 'application/octet-stream', size: file.size, dataUrl: String(reader.result), createdAt: new Date().toISOString(), syncStatus: socket.connected ? 'SHARED_LOCAL_NETWORK' : 'SAVED_ON_DEVICE' };
-      if (!saveLocalFile(group.code, record)) { setError('Device storage is full. Save or remove older shared files before adding this one.'); return; }
+      if (!await saveLocalFile(group.code, record)) { setError('Device storage is full or encrypted storage is unavailable. Remove older files and try again.'); return; }
       setError('');
       onFileCreated?.(record);
       if (socket.connected && !group.localOnly) {
         sendSharedFile(group.code, record);
       } else {
-        const queue = readList(FILE_QUEUE_KEY(group.code));
-        if (!queue.some(item => item.id === record.id)) localStorage.setItem(FILE_QUEUE_KEY(group.code), JSON.stringify([...queue, record]));
+        const queue = await readList(FILE_QUEUE_KEY(group.code), group.code);
+        if (!queue.some(item => item.id === record.id)) await saveList(FILE_QUEUE_KEY(group.code), group.code, [...queue, record]);
         setError('Saved on this device. It will share when the local network reconnects.');
       }
     };

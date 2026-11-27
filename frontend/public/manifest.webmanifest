@@ -1,0 +1,13 @@
+{
+  "name": "GroundLink Edu",
+  "short_name": "GroundLink Edu",
+  "description": "Offline classroom, group learning, and fieldwork hub",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#080b09",
+  "theme_color": "#080b09",
+  "icons": [
+    { "src": "/groundlink-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

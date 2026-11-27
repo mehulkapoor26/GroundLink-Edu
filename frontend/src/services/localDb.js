@@ -1,3 +1,5 @@
+import { decryptLocalRecord, encryptLocalRecord } from './offlineCrypto.js';
+
 const DB_NAME = 'groundlink-local';
 const DB_VERSION = 2;
 
@@ -35,6 +37,15 @@ function requestResult(request) {
   });
 }
 
+async function sealDbRecord(record, collection) {
+  const scope = collection === 'groups' ? 'groups' : `${collection}:${record.groupCode || 'local'}`;
+  return { id: record.id, __groundlinkEncryptedRecord: await encryptLocalRecord(record, scope), __groundlinkScope: scope };
+}
+async function openDbRecord(record) {
+  if (!record?.__groundlinkEncryptedRecord) return record;
+  return decryptLocalRecord(record.__groundlinkEncryptedRecord, record.__groundlinkScope);
+}
+
 export function mergeMessages(...lists) {
   const merged = new Map();
   for (const message of lists.flat()) {
@@ -49,7 +60,8 @@ export function mergeMessages(...lists) {
 
 export async function cacheMessage(message) {
   if (!globalThis.indexedDB || !message?.id) return;
-  await runTransaction(['messages'], 'readwrite', tx => tx.objectStore('messages').put(message));
+  const sealed = await sealDbRecord(message, 'messages');
+  await runTransaction(['messages'], 'readwrite', tx => tx.objectStore('messages').put(sealed));
 }
 
 export async function getCachedMessages(groupCode) {
@@ -61,7 +73,8 @@ export async function getCachedMessages(groupCode) {
       requestResult(tx.objectStore('messages').getAll()),
       requestResult(tx.objectStore('voiceNotes').getAll()),
     ]);
-    return mergeMessages(messages, voiceNotes)
+    const decoded = await Promise.all([...messages, ...voiceNotes].map(openDbRecord));
+    return mergeMessages(decoded.slice(0, messages.length), decoded.slice(messages.length))
       .filter(message => message.groupCode === groupCode)
       .map(message => message.type === 'voice' && !message.status ? { ...message, status: 'synced' } : message);
   } finally { db.close(); }
@@ -70,38 +83,36 @@ export async function getCachedMessages(groupCode) {
 export async function saveVoiceNote(note) {
   if (!note?.id || !note?.audioBlob) throw new Error('A voice note needs an id and audio recording');
   const record = { ...note, type: 'voice', timestamp: note.timestamp || note.createdAt || new Date().toISOString() };
+  const [sealedVoice, sealedMessage] = await Promise.all([sealDbRecord(record, 'voiceNotes'), sealDbRecord(record, 'messages')]);
   await runTransaction(['messages', 'voiceNotes'], 'readwrite', tx => {
-    tx.objectStore('voiceNotes').put(record);
-    tx.objectStore('messages').put(record);
+    tx.objectStore('voiceNotes').put(sealedVoice);
+    tx.objectStore('messages').put(sealedMessage);
   });
   return record;
 }
 
 export async function updateVoiceNote(id, updates) {
   const db = await openDb();
+  let notes;
   try {
-    const tx = db.transaction(['messages', 'voiceNotes'], 'readwrite');
-    const store = tx.objectStore('voiceNotes');
-    const notes = await requestResult(store.getAll());
-    const current = notes.find(note => note.id === id || note.clientMessageId === id || note.clientId === id);
-    if (!current) return null;
-    const updated = { ...current, ...updates };
-    store.put(updated);
-    tx.objectStore('messages').put(updated);
-    await new Promise((resolve, reject) => {
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error || new Error('Could not update voice note'));
-      tx.onabort = () => reject(tx.error || new Error('Voice note update was cancelled'));
-    });
-    return updated;
+    notes = await Promise.all((await requestResult(db.transaction('voiceNotes', 'readonly').objectStore('voiceNotes').getAll())).map(openDbRecord));
   } finally { db.close(); }
+  const current = notes.find(note => note.id === id || note.clientMessageId === id || note.clientId === id);
+  if (!current) return null;
+  const updated = { ...current, ...updates };
+  const [sealedVoice, sealedMessage] = await Promise.all([sealDbRecord(updated, 'voiceNotes'), sealDbRecord(updated, 'messages')]);
+  await runTransaction(['messages', 'voiceNotes'], 'readwrite', tx => {
+    tx.objectStore('voiceNotes').put(sealedVoice);
+    tx.objectStore('messages').put(sealedMessage);
+  });
+  return updated;
 }
 
 export async function getVoiceNotes(groupCode) {
   if (!globalThis.indexedDB) return [];
   const db = await openDb();
   try {
-    const notes = await requestResult(db.transaction('voiceNotes').objectStore('voiceNotes').getAll());
+    const notes = await Promise.all((await requestResult(db.transaction('voiceNotes').objectStore('voiceNotes').getAll())).map(openDbRecord));
     return notes.filter(note => !groupCode || note.groupCode === groupCode)
       .sort((a, b) => String(a.timestamp || a.createdAt || '').localeCompare(String(b.timestamp || b.createdAt || '')));
   } finally { db.close(); }
@@ -111,7 +122,7 @@ export async function getVoiceNote(id) {
   if (!globalThis.indexedDB || !id) return null;
   const db = await openDb();
   try {
-    const notes = await requestResult(db.transaction('voiceNotes').objectStore('voiceNotes').getAll());
+    const notes = await Promise.all((await requestResult(db.transaction('voiceNotes').objectStore('voiceNotes').getAll())).map(openDbRecord));
     return notes.find(note => note.id === id || note.clientMessageId === id || note.clientId === id) || null;
   } finally { db.close(); }
 }
@@ -124,14 +135,15 @@ export async function getPendingVoiceNotes(groupCode) {
 
 export async function cacheGroup(group) {
   if (!globalThis.indexedDB || !group?.id) return;
-  await runTransaction(['groups'], 'readwrite', tx => tx.objectStore('groups').put(group));
+  const sealed = await sealDbRecord(group, 'groups');
+  await runTransaction(['groups'], 'readwrite', tx => tx.objectStore('groups').put(sealed));
 }
 
 export async function getCachedGroup(groupId) {
   if (!globalThis.indexedDB || !groupId) return null;
   const db = await openDb();
   try {
-    const groups = await requestResult(db.transaction('groups').objectStore('groups').getAll());
+    const groups = await Promise.all((await requestResult(db.transaction('groups').objectStore('groups').getAll())).map(openDbRecord));
     return groups.find(group => String(group.id) === String(groupId)) || null;
   }
   finally { db.close(); }
@@ -141,7 +153,7 @@ export async function getCachedGroupByCode(code) {
   if (!globalThis.indexedDB || !code) return null;
   const db = await openDb();
   try {
-    const groups = await requestResult(db.transaction('groups').objectStore('groups').getAll());
+    const groups = await Promise.all((await requestResult(db.transaction('groups').objectStore('groups').getAll())).map(openDbRecord));
     return groups.find(group => String(group.code).toUpperCase() === String(code).toUpperCase()) || null;
   } finally { db.close(); }
 }

@@ -1,6 +1,6 @@
 import forge from 'node-forge';
 import { networkInterfaces } from 'node:os';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -74,23 +74,38 @@ async function createCertificate(addresses) {
 export async function getLanHttpsOptions() {
   const addresses = lanAddresses();
   await mkdir(certificateDirectory, { recursive: true });
+  const readMatchingCertificate = async () => {
+    try {
+      const [metadataText, key, cert] = await Promise.all([readFile(metadataPath, 'utf8'), readFile(keyPath, 'utf8'), readFile(certificatePath, 'utf8')]);
+      const metadata = JSON.parse(metadataText);
+      const recentEnough = Date.now() - metadata.createdAt < 180 * 24 * 60 * 60 * 1000;
+      if (metadata.serialVersion === 2 && recentEnough && JSON.stringify(metadata.addresses) === JSON.stringify(addresses)) return { key, cert };
+    } catch { /* Generate a certificate if none matches the current LAN addresses. */ }
+    return null;
+  };
+  const cached = await readMatchingCertificate();
+  if (cached) return cached;
 
+  const lockPath = resolve(certificateDirectory, 'generation.lock');
+  let locked = false;
+  for (let attempt = 0; attempt < 600; attempt += 1) {
+    try { await mkdir(lockPath); locked = true; break; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const matching = await readMatchingCertificate();
+      if (matching) return matching;
+      try { if (Date.now() - (await stat(lockPath)).mtimeMs > 30_000) await rm(lockPath, { recursive: true, force: true }); } catch { /* another process may be replacing the lock */ }
+      await new Promise(resolveWait => setTimeout(resolveWait, 100));
+    }
+  }
+  if (!locked) throw new Error('Timed out preparing the local HTTPS certificate.');
   try {
-    const [metadataText, key, cert] = await Promise.all([
-      readFile(metadataPath, 'utf8'),
-      readFile(keyPath, 'utf8'),
-      readFile(certificatePath, 'utf8'),
-    ]);
-    const metadata = JSON.parse(metadataText);
-    const recentEnough = Date.now() - metadata.createdAt < 180 * 24 * 60 * 60 * 1000;
-    if (metadata.serialVersion === 2 && recentEnough && JSON.stringify(metadata.addresses) === JSON.stringify(addresses)) return { key, cert };
-  } catch { /* Generate a certificate if no matching LAN certificate is cached. */ }
-
-  const tls = await createCertificate(addresses);
-  await Promise.all([
-    writeFile(keyPath, tls.key, { mode: 0o600 }),
-    writeFile(certificatePath, tls.cert),
-    writeFile(metadataPath, JSON.stringify({ serialVersion: 2, createdAt: Date.now(), addresses }, null, 2)),
-  ]);
-  return tls;
+    const matching = await readMatchingCertificate();
+    if (matching) return matching;
+    const tls = await createCertificate(addresses);
+    await writeFile(keyPath, tls.key, { mode: 0o600 });
+    await writeFile(certificatePath, tls.cert);
+    await writeFile(metadataPath, JSON.stringify({ serialVersion: 2, createdAt: Date.now(), addresses }, null, 2));
+    return tls;
+  } finally { await rm(lockPath, { recursive: true, force: true }); }
 }

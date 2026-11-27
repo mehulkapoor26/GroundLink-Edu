@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { resolveShareOrigin } from '../../utils/shareOrigin.js';
+import { readEncryptedLocalRecord, writeEncryptedLocalRecord } from '../../services/offlineCrypto.js';
 
-const API_BASE = import.meta.env.VITE_API_URL || "/api";
+const API_BASE = "/api";
 const STORAGE_KEY = "groundlink-qr-attendance-state";
 
 function loadSavedState() {
@@ -37,10 +38,28 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
   );
   const [memberName, setMemberName] = useState("");
   const [attendees, setAttendees] = useState(() => saved?.attendees || []);
+  const [storageReady, setStorageReady] = useState(false);
 
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(false);
   const canCreateSession = role === 'Teacher' || role === 'Dean';
+
+  useEffect(() => {
+    let active = true;
+    readEncryptedLocalRecord(STORAGE_KEY, null, 'attendance').then(value => {
+      if (!active) return;
+      if (value && typeof value === 'object') {
+        if (!group?.id && !urlGroupId && value.groupId) setGroupId(String(value.groupId));
+        if (value.title) setTitle(value.title);
+        if (value.subjectName) setSubjectName(value.subjectName);
+        if (value.session) setSession(value.session);
+        if (!urlAttendanceCode && value.sessionCode) setSessionCode(value.sessionCode);
+        if (Array.isArray(value.attendees)) setAttendees(value.attendees);
+        if (value.session && value.session.isActive !== false && value.session.status !== 'closed') setActiveSessions([value.session]);
+      }
+    }).catch(() => {}).finally(() => { if (active) setStorageReady(true); });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     if (group?.id) {
@@ -62,22 +81,9 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
   }, [urlAttendanceCode, urlGroupId]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          groupId,
-          title,
-          subjectName,
-          session,
-          sessionCode,
-          attendees,
-        })
-      );
-    } catch {
-      // Ignore storage errors in restricted browser contexts
-    }
-  }, [groupId, title, subjectName, session, sessionCode, attendees]);
+    if (!storageReady) return;
+    void writeEncryptedLocalRecord(STORAGE_KEY, { groupId, title, subjectName, session, sessionCode, attendees }, 'attendance').catch(() => {});
+  }, [storageReady, groupId, title, subjectName, session, sessionCode, attendees]);
 
   useEffect(() => {
     if (!isLocalNetwork) return;
@@ -111,7 +117,7 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
         .catch(() => current && setQrDataUrl(""));
     }).catch(() => { if (current) { setQrTargetUrl(''); setQrDataUrl(''); } });
     return () => { current = false; };
-  }, [session?.sessionCode, groupId]);
+  }, [session?.sessionCode, groupId, isLocalNetwork]);
 
   async function copyQrTarget() {
     if (!qrTargetUrl) return;

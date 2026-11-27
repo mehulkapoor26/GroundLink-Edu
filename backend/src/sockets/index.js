@@ -16,7 +16,7 @@ export function configureSockets(io) {
       try {
         const normalized = String(code || '').toUpperCase();
         const store = await getStore();
-        const group = store.groups.find(item => item.code === normalized);
+        const group = store.groups.find(item => item.code === normalized) || (normalized === 'DEFAULT-GROUP' ? { id: 'default-group', code: 'DEFAULT-GROUP', name: 'Offline Group', localOnly: false } : null);
         if (!group) return acknowledge({ ok: false, error: 'Group not found' });
         const memberName = String(name || 'Guest').trim().slice(0, 32) || 'Guest';
         const member = { id: socket.id, name: memberName, joinedAt: new Date().toISOString() };

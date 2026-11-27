@@ -94,24 +94,11 @@ export async function recordEnterpriseAudit({ actor = 'Guest', role, action, rub
 }
 
 function queueGeSync(entry) {
-  const endpoint = process.env.GE_CLOUD_ENDPOINT;
-  if (!endpoint) { syncQueue.push(entry); return; }
   syncQueue.push(entry);
-  void flushGeSync();
 }
 
 export async function flushGeSync() {
-  const endpoint = process.env.GE_CLOUD_ENDPOINT;
-  if (!endpoint || !syncQueue.length) return { syncStatus: 'QUEUED_OFFLINE_GE_SYNC', queued: syncQueue.length };
-  while (syncQueue.length) {
-    const entry = syncQueue[0];
-    try {
-      const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(entry), signal: AbortSignal.timeout(2500) });
-      if (!response.ok) break;
-      syncQueue.shift();
-    } catch { break; }
-  }
-  return { syncStatus: syncQueue.length ? 'QUEUED_OFFLINE_GE_SYNC' : 'SYNCED_GE_CLOUD', queued: syncQueue.length };
+  return { syncStatus: 'QUEUED_OFFLINE_GE_SYNC', queued: syncQueue.length };
 }
 
 export async function getEnterpriseAudit() { return [...await loadAudit()].reverse(); }
@@ -185,5 +172,5 @@ export async function answerEnterpriseDoubt({ id, teacherAnswer = '', actor = 'T
 }
 export async function getEnterpriseStatus() {
   await loadAudit();
-  return { enterpriseMode: process.env.GE_CLOUD_ENDPOINT ? 'Google Cloud GE Sync Ready' : ENTERPRISE_MODE, connector: 'Gemini Enterprise (Google Cloud) • Offline Grounded Mode', syncStatus: syncQueue.length ? 'QUEUED_OFFLINE_GE_SYNC' : (process.env.GE_CLOUD_ENDPOINT ? 'SYNC_READY' : 'LOCAL_GROUNDED'), queued: syncQueue.length, rubricCount: Object.keys(rubricStore).length };
+  return { enterpriseMode: ENTERPRISE_MODE, connector: 'Gemini Enterprise (Google Cloud) • Offline Grounded Mode', syncStatus: syncQueue.length ? 'QUEUED_OFFLINE_GE_SYNC' : 'LOCAL_GROUNDED', queued: syncQueue.length, rubricCount: Object.keys(rubricStore).length };
 }

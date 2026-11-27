@@ -28,6 +28,7 @@ import {
 import {
   broadcastPendingVoiceNotes, resetInterruptedVoiceNotes, syncPendingVoiceNotes,
 } from '../services/voiceNotes.js';
+import { decryptLocalRecord, encryptLocalRecord, readEncryptedLocalRecord, writeEncryptedLocalRecord } from '../services/offlineCrypto.js';
 
 const ACTIVE_GROUP_KEY = 'groundlink-active-group-id';
 const GE_AUDIT_KEY = 'groundlink-ge-enterprise-audit';
@@ -51,7 +52,7 @@ const GE_RUBRIC_PREVIEW = {
 };
 
 function readLocalDoubts() { try { const value = JSON.parse(localStorage.getItem(GE_DOUBTS_KEY) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
-function persistLocalDoubts(value) { try { localStorage.setItem(GE_DOUBTS_KEY, JSON.stringify(value)); } catch { /* in-memory state remains available for this session */ } }
+function persistLocalDoubts(value) { void writeEncryptedLocalRecord(GE_DOUBTS_KEY, value, 'enterprise-doubts').catch(() => {}); }
 function mergeDoubts(current, incoming) {
   const byId = new Map(current.map(item => [item.id, item]));
   for (const item of incoming) {
@@ -74,6 +75,15 @@ function browserIsLocalNetwork() { return globalThis.navigator?.onLine === false
 function loadStudyMaterials() { try { const value = JSON.parse(localStorage.getItem(STUDY_MATERIALS_KEY) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
 function loadDoubtNotifications() { try { const value = JSON.parse(localStorage.getItem(DOUBT_NOTIFICATIONS_KEY) || '{"teacher":[],"student":[]}'); return { teacher: Array.isArray(value.teacher) ? value.teacher : [], student: Array.isArray(value.student) ? value.student : [] }; } catch { return { teacher: [], student: [] }; } }
 function saveDoubtNotifications(value) { try { localStorage.setItem(DOUBT_NOTIFICATIONS_KEY, JSON.stringify(value)); } catch { /* Alerts remain available for this session. */ } }
+async function broadcastGroupMessage(message) {
+  if (!message?.groupCode || typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel('groundlink-group-messages');
+    const envelope = await encryptLocalRecord(message, `messages:${message.groupCode}`);
+    channel.postMessage({ groupCode: message.groupCode, envelope });
+    window.setTimeout(() => channel.close(), 250);
+  } catch { /* Local persistence remains available if channels are blocked. */ }
+}
 function addDoubtNotification(role, notification) {
   const current = loadDoubtNotifications();
   const rows = current[role].filter(item => item.id !== notification.id);
@@ -243,7 +253,7 @@ export default function App() {
   const [sampleDataMessage, setSampleDataMessage] = useState('');
   const [doubts, setDoubts] = useState(readLocalDoubts);
   const [teacherDrafts, setTeacherDrafts] = useState({});
-  const [enterpriseAudit, setEnterpriseAudit] = useState(() => { try { return JSON.parse(localStorage.getItem(GE_AUDIT_KEY) || '[]'); } catch { return []; } });
+  const [enterpriseAudit, setEnterpriseAudit] = useState(() => { try { const value = JSON.parse(localStorage.getItem(GE_AUDIT_KEY) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } });
   const [enterpriseStatus, setEnterpriseStatus] = useState({ connector: 'Gemini Enterprise (Google Cloud) • Offline Grounded Mode', syncStatus: 'QUEUED_OFFLINE_GE_SYNC', queued: 0 });
   const [cohortSummary, setCohortSummary] = useState([]);
   const [mobileNav, setMobileNav]     = useState(false);
@@ -255,6 +265,22 @@ export default function App() {
         window.sessionStorage.getItem('groundlink-name') || guestName;
     } catch { return guestName; }
   });
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      readEncryptedLocalRecord(GE_DOUBTS_KEY, [], 'enterprise-doubts'),
+      readEncryptedLocalRecord(STUDY_MATERIALS_KEY, [], 'study-materials'),
+      readEncryptedLocalRecord(GE_AUDIT_KEY, [], 'enterprise-audit'),
+      readEncryptedLocalRecord(CHECKLIST_STORAGE_KEY, [], 'personal-checklist'),
+    ]).then(([savedDoubts, savedMaterials, savedAudit, savedPersonalTasks]) => {
+      if (!active) return;
+      if (Array.isArray(savedDoubts)) setDoubts(current => mergeDoubts(current, savedDoubts));
+      if (Array.isArray(savedMaterials)) setStudyMaterials(current => current.length ? current : savedMaterials);
+      if (Array.isArray(savedAudit)) setEnterpriseAudit(current => current.length ? current : savedAudit);
+      if (Array.isArray(savedPersonalTasks)) setPersonalChecklist(current => current.length ? current : savedPersonalTasks);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   const userName = useRef(currentUser);
   const joinedRef = useRef(false);
   const applyGroupWorkspaceRef = useRef(null);
@@ -290,7 +316,7 @@ export default function App() {
         }
       } catch { /* display local grounded mode */ }
       try {
-        const outbox = (() => { try { return JSON.parse(localStorage.getItem(GE_DOUBT_OUTBOX_KEY) || '[]'); } catch { return []; } })();
+        const outbox = await readEncryptedLocalRecord(GE_DOUBT_OUTBOX_KEY, [], 'doubt-outbox');
         const remaining = [];
         const synced = [];
         for (const action of outbox) {
@@ -302,7 +328,7 @@ export default function App() {
             synced.push(saved);
           } catch { remaining.push(action); }
         }
-        localStorage.setItem(GE_DOUBT_OUTBOX_KEY, JSON.stringify(remaining));
+        await writeEncryptedLocalRecord(GE_DOUBT_OUTBOX_KEY, remaining, 'doubt-outbox');
         const remote = await api('/enterprise/doubts', { headers: { 'X-Enterprise-Role': enterpriseRole, 'X-Enterprise-Actor': currentUser } });
         if (mounted) setDoubts(current => {
           const merged = mergeDoubts(current, [...synced, ...remote]);
@@ -311,7 +337,7 @@ export default function App() {
         });
       } catch { /* local doubt queue is the offline source of truth */ }
       try {
-        const rubricQueue = (() => { try { return JSON.parse(localStorage.getItem(GE_RUBRIC_OUTBOX_KEY) || '[]'); } catch { return []; } })();
+        const rubricQueue = await readEncryptedLocalRecord(GE_RUBRIC_OUTBOX_KEY, [], 'rubric-outbox');
         const unsynced = [];
         for (const item of rubricQueue) {
           try {
@@ -319,7 +345,7 @@ export default function App() {
             item.rubric = saved;
           } catch { unsynced.push(item); }
         }
-        localStorage.setItem(GE_RUBRIC_OUTBOX_KEY, JSON.stringify(unsynced));
+        await writeEncryptedLocalRecord(GE_RUBRIC_OUTBOX_KEY, unsynced, 'rubric-outbox');
         const remote = await api('/enterprise/rubrics');
         const local = (() => { try { return JSON.parse(localStorage.getItem(GE_RUBRICS_KEY) || '{}'); } catch { return {}; } })();
         const merged = { ...GE_RUBRIC_PREVIEW, ...Object.fromEntries(remote.map(item => [item.category, item])) };
@@ -334,13 +360,13 @@ export default function App() {
         try {
           const rows = await api('/enterprise/audit', { headers: { 'X-Enterprise-Role': enterpriseRole } });
           if (mounted) {
-            const local = (() => { try { return JSON.parse(localStorage.getItem(GE_AUDIT_KEY) || '[]'); } catch { return []; } })();
+            const local = await readEncryptedLocalRecord(GE_AUDIT_KEY, [], 'enterprise-audit');
             const combined = [...rows, ...local].filter((row, index, all) => all.findIndex(other =>
               (row.hash && other.hash && other.hash === row.hash) ||
               (row.details?.doubtId && other.details?.doubtId === row.details.doubtId && other.action === row.action && other.actor === row.actor)
             ) === index).slice(0, 100);
             setEnterpriseAudit(combined);
-            try { localStorage.setItem(GE_AUDIT_KEY, JSON.stringify(combined)); } catch { /* audit API remains available when storage is full */ }
+            void writeEncryptedLocalRecord(GE_AUDIT_KEY, combined, 'enterprise-audit').catch(() => {});
           }
         } catch { /* local audit cache remains available offline */ }
       }
@@ -365,7 +391,7 @@ export default function App() {
       if (!row) return;
       setEnterpriseAudit(current => {
         const next = [row, ...current].slice(0, 100);
-        try { localStorage.setItem(GE_AUDIT_KEY, JSON.stringify(next)); } catch { /* best-effort browser mirror */ }
+        void writeEncryptedLocalRecord(GE_AUDIT_KEY, next, 'enterprise-audit').catch(() => {});
         return next;
       });
     };
@@ -441,6 +467,7 @@ export default function App() {
   useEffect(() => {
     if (!group) return;
     let mounted = true;
+    let localMessageChannel;
     joinedRef.current = false;
 
     function onQueueChange(message) {
@@ -499,7 +526,27 @@ export default function App() {
             sessionStorage.setItem('groundlink-name', result.member.name);
             userName.current = result.member.name;
             setCurrentUser(result.member.name);
-            if (result.workspace) applyGroupWorkspaceRef.current?.({ ...result.workspace, groupCode: group.code });
+            if (result.workspace) {
+              const defaultId = encodeURIComponent('default-group');
+              let importedTo = '';
+              try { importedTo = localStorage.getItem('groundlink-default-workspace-migrated-to') || ''; } catch { /* use server workspace when storage is unavailable */ }
+              const scope = `group:${defaultId}`;
+              void Promise.all([readEncryptedLocalRecord(`groundlink-study-checklist:group:${defaultId}`, [], scope), readEncryptedLocalRecord(`groundlink-group-polls:${defaultId}`, [], scope)]).then(([defaultChecklist, defaultPolls]) => {
+                if (!mounted) return;
+                if (!importedTo && (defaultChecklist.length || defaultPolls.length)) {
+                  const workspace = {
+                    ...result.workspace, key: groupChecklistKey, groupCode: group.code,
+                    checklist: [...(result.workspace.checklist || []), ...defaultChecklist.filter(item => !(result.workspace.checklist || []).some(existing => existing.id === item.id))],
+                    polls: [...(result.workspace.polls || []), ...defaultPolls.filter(item => !(result.workspace.polls || []).some(existing => existing.id === item.id))],
+                    checklistUpdatedAt: Math.max(Number(result.workspace.checklistUpdatedAt) || 0, loadTimestamp(`groundlink-group-checklist-updated:${defaultId}`), Date.now()),
+                    pollsUpdatedAt: Math.max(Number(result.workspace.pollsUpdatedAt) || 0, loadTimestamp(`groundlink-group-polls-updated:${defaultId}`), Date.now()),
+                  };
+                  setGroupWorkspaceState(workspace); persistGroupWorkspace(workspace);
+                  try { localStorage.setItem('groundlink-default-workspace-migrated-to', group.code); } catch { /* keep the in-memory merge */ }
+                  publishGroupWorkspace(workspace);
+                } else applyGroupWorkspaceRef.current?.({ ...result.workspace, key: groupChecklistKey, groupCode: group.code });
+              }).catch(() => applyGroupWorkspaceRef.current?.({ ...result.workspace, key: groupChecklistKey, groupCode: group.code }));
+            }
             syncAndPublish();
           } else {
             setJoinError(result?.error || 'Unable to join group');
@@ -528,6 +575,20 @@ export default function App() {
     const onGroupWorkspace = workspace => {
       if (workspace.groupCode === group.code) applyGroupWorkspaceRef.current?.(workspace);
     };
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        localMessageChannel = new BroadcastChannel('groundlink-group-messages');
+        localMessageChannel.onmessage = event => {
+          const incoming = event.data;
+          if (!mounted || incoming?.groupCode !== group.code || (!incoming.message && !incoming.envelope)) return;
+          void (incoming.envelope ? decryptLocalRecord(incoming.envelope, `messages:${group.code}`) : Promise.resolve(incoming.message)).then(message => {
+            if (!mounted || !message) return;
+            setMessages(current => mergeMessages(current, [message]));
+            cacheMessage(message).catch(() => {});
+          }).catch(() => {});
+        };
+      }
+    } catch { /* Socket and local storage remain available. */ }
 
     const onMemberUpdate = list => {
       if (!mounted) return;
@@ -576,10 +637,39 @@ export default function App() {
       socket.off('connect',        onConnect);
       socket.off('disconnect',     onDisconnect);
       socket.off('voice:speaking', onSpeaking);
+      localMessageChannel?.close();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      joinedRef.current = false;
+    };
+  }, [group]);
+
+  useEffect(() => {
+    if (group) return;
+    let mounted = true;
+    const defaultChecklistKey = `groundlink-study-checklist:group:${encodeURIComponent('default-group')}`;
+    const joinDefault = () => {
+      if (!socket.connected) return;
+      socket.emit('group:join', { code: 'DEFAULT-GROUP', name: userName.current }, result => {
+        if (!mounted || !result?.ok) return;
+        joinedRef.current = true;
+        const workspace = result.workspace || { checklist: [], polls: [], checklistUpdatedAt: 0, pollsUpdatedAt: 0 };
+        applyGroupWorkspaceRef.current?.({ ...workspace, key: defaultChecklistKey, groupCode: 'DEFAULT-GROUP' });
+      });
+    };
+    const onWorkspace = workspace => {
+      if (mounted && workspace.groupCode === 'DEFAULT-GROUP') applyGroupWorkspaceRef.current?.({ ...workspace, key: defaultChecklistKey });
+    };
+    socket.on('connect', joinDefault);
+    socket.on('group:workspace:updated', onWorkspace);
+    socket.connect();
+    if (socket.connected) joinDefault();
+    return () => {
+      mounted = false;
+      socket.off('connect', joinDefault);
+      socket.off('group:workspace:updated', onWorkspace);
       joinedRef.current = false;
     };
   }, [group]);
@@ -589,6 +679,7 @@ export default function App() {
     if (message?.groupCode === group?.code) {
       setMessages(current => mergeMessages(current, [message]));
       cacheMessage(message).catch(() => {});
+      broadcastGroupMessage(message);
       if (message.status === 'synced' && message.broadcastPending && joinedRef.current) {
         broadcastPendingVoiceNotes(group.code, updated => {
           setMessages(current => mergeMessages(current, [updated]));
@@ -601,7 +692,8 @@ export default function App() {
   const onFileCreated = useCallback(file => {
     setMessages(current => mergeMessages(current, [file]));
     cacheMessage(file).catch(() => {});
-  }, []);
+    broadcastGroupMessage(file);
+  }, [group?.code]);
 
   // ── Sidebar navigation ───────────────────────────────────────────
   const chosenFeature = useMemo(
@@ -638,10 +730,10 @@ export default function App() {
     window.dispatchEvent(new CustomEvent('groundlink:enterprise-audit', { detail: { timestamp: new Date().toISOString(), actor: currentUser, role: enterpriseRole, action, rubricRef, syncStatus, details } }));
   }
 
-  function queueDoubtAction(action) {
+  async function queueDoubtAction(action) {
     try {
-      const queued = JSON.parse(localStorage.getItem(GE_DOUBT_OUTBOX_KEY) || '[]');
-      localStorage.setItem(GE_DOUBT_OUTBOX_KEY, JSON.stringify([...queued, action]));
+      const queued = await readEncryptedLocalRecord(GE_DOUBT_OUTBOX_KEY, [], 'doubt-outbox');
+      await writeEncryptedLocalRecord(GE_DOUBT_OUTBOX_KEY, [...queued, action], 'doubt-outbox');
     } catch { /* Local doubt state remains saved even if the outbox is unavailable. */ }
   }
 
@@ -712,8 +804,8 @@ export default function App() {
       setRubricSaveMessage('Rubric checkpoint saved to the local vault and backend.');
     } catch {
       try {
-        const queue = JSON.parse(localStorage.getItem(GE_RUBRIC_OUTBOX_KEY) || '[]');
-        localStorage.setItem(GE_RUBRIC_OUTBOX_KEY, JSON.stringify([...queue, { rubric, actor: currentUser, role: enterpriseRole }]));
+        const queue = await readEncryptedLocalRecord(GE_RUBRIC_OUTBOX_KEY, [], 'rubric-outbox');
+        await writeEncryptedLocalRecord(GE_RUBRIC_OUTBOX_KEY, [...queue, { rubric, actor: currentUser, role: enterpriseRole }], 'rubric-outbox');
       } catch { /* The current in-memory and local rubric copy remains active. */ }
       setRubricSaveMessage('Saved offline. This checkpoint will sync to the backend when it is reachable.');
     }
@@ -721,8 +813,7 @@ export default function App() {
 
   function storeStudyMaterials(next) {
     setStudyMaterials(next);
-    try { localStorage.setItem(STUDY_MATERIALS_KEY, JSON.stringify(next)); setStudyMaterialMessage('Saved on this device.'); }
-    catch { setStudyMaterialMessage('Saved for this session, but device storage is full.'); }
+    void writeEncryptedLocalRecord(STUDY_MATERIALS_KEY, next, 'study-materials').then(() => setStudyMaterialMessage('Saved encrypted on this device.')).catch(() => setStudyMaterialMessage('Saved for this session, but device storage is full.'));
   }
   async function uploadStudyMaterial(event) {
     const file = event.target.files?.[0];
@@ -771,8 +862,7 @@ export default function App() {
     setStudyMaterials(current => current.map(item => item.id === id ? { ...item, text: text.slice(0, 200000), note: '' } : item));
   }
   function persistStudyMaterialText() {
-    try { localStorage.setItem(STUDY_MATERIALS_KEY, JSON.stringify(studyMaterials)); setStudyMaterialMessage('Text saved on this device.'); }
-    catch { setStudyMaterialMessage('Text is available for this session, but device storage is full.'); }
+    void writeEncryptedLocalRecord(STUDY_MATERIALS_KEY, studyMaterials, 'study-materials').then(() => setStudyMaterialMessage('Text saved encrypted on this device.')).catch(() => setStudyMaterialMessage('Text is available for this session, but device storage is full.'));
   }
   function answerFromStudyMaterials(event) {
     event.preventDefault();
@@ -814,43 +904,63 @@ export default function App() {
       : { text: 'I could not find those terms in the selected material’s extracted text. Try another file or edit its notes.', sources: [] });
   }
 
-  const groupStorageId = group ? encodeURIComponent(group.code || group.id) : '';
-  const groupChecklistKey = groupStorageId ? `groundlink-study-checklist:group:${groupStorageId}` : '';
-  const groupPollsKey = groupStorageId ? `groundlink-group-polls:${groupStorageId}` : '';
-  const groupChecklistTimeKey = groupStorageId ? `groundlink-group-checklist-updated:${groupStorageId}` : '';
-  const groupPollsTimeKey = groupStorageId ? `groundlink-group-polls-updated:${groupStorageId}` : '';
-  const fallbackWorkspace = groupChecklistKey ? {
+  const groupStorageId = encodeURIComponent(group?.code || group?.id || 'default-group');
+  const groupChecklistKey = `groundlink-study-checklist:group:${groupStorageId}`;
+  const groupPollsKey = `groundlink-group-polls:${groupStorageId}`;
+  const groupChecklistTimeKey = `groundlink-group-checklist-updated:${groupStorageId}`;
+  const groupPollsTimeKey = `groundlink-group-polls-updated:${groupStorageId}`;
+  const fallbackWorkspace = {
     key: groupChecklistKey,
     checklist: loadChecklist(groupChecklistKey),
     polls: loadList(groupPollsKey),
     checklistUpdatedAt: loadTimestamp(groupChecklistTimeKey),
     pollsUpdatedAt: loadTimestamp(groupPollsTimeKey),
-  } : { key: '', checklist: [], polls: [], checklistUpdatedAt: 0, pollsUpdatedAt: 0 };
+  };
   const groupWorkspace = groupWorkspaceState.key === groupChecklistKey ? groupWorkspaceState : fallbackWorkspace;
-  const groupChecklist = groupChecklistKey ? groupWorkspace.checklist.map(item => ({ ...item, createdBy: item.createdBy || currentUser, completedBy: Array.isArray(item.completedBy) ? item.completedBy : item.done ? [item.createdBy || currentUser] : [] })) : [];
+  const groupChecklist = groupWorkspace.checklist.map(item => ({ ...item, createdBy: item.createdBy || 'Unknown member', completedBy: Array.isArray(item.completedBy) ? item.completedBy : item.done && item.createdBy ? [item.createdBy] : [] }));
   const groupPolls = groupWorkspace.polls;
   useEffect(() => { setGroupChecklistInput(''); setPollQuestion(''); setPollOptions(['', '']); }, [groupChecklistKey]);
   function persistGroupWorkspace(workspace) {
     try {
-      localStorage.setItem(groupChecklistKey, JSON.stringify(workspace.checklist));
-      localStorage.setItem(groupPollsKey, JSON.stringify(workspace.polls));
-      localStorage.setItem(groupChecklistTimeKey, String(workspace.checklistUpdatedAt || 0));
-      localStorage.setItem(groupPollsTimeKey, String(workspace.pollsUpdatedAt || 0));
+      const keyId = encodeURIComponent(group?.code || group?.id || 'default-group');
+      const scope = `group:${keyId}`;
+      void writeEncryptedLocalRecord(`groundlink-study-checklist:group:${keyId}`, workspace.checklist, scope).catch(() => {});
+      void writeEncryptedLocalRecord(`groundlink-group-polls:${keyId}`, workspace.polls, scope).catch(() => {});
+      localStorage.setItem(`groundlink-group-checklist-updated:${keyId}`, String(workspace.checklistUpdatedAt || 0));
+      localStorage.setItem(`groundlink-group-polls-updated:${keyId}`, String(workspace.pollsUpdatedAt || 0));
     } catch { /* Keep the current group workspace in memory if storage is full. */ }
   }
   function publishGroupWorkspace(workspace) {
-    if (!group || group.localOnly || !joinedRef.current || !socket.connected) return;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const channel = new BroadcastChannel('groundlink-group-workspace');
+        const scope = `group:${encodeURIComponent(group?.code || group?.id || 'default-group')}`;
+        void encryptLocalRecord(workspace, scope).then(envelope => channel.postMessage({ key: groupChecklistKey, envelope })).catch(() => channel.postMessage({ key: groupChecklistKey, workspace }));
+        window.setTimeout(() => channel.close(), 1000);
+      } catch { /* localStorage remains the offline fallback */ }
+    }
+    if (group?.localOnly || !joinedRef.current || !socket.connected) return;
     socket.emit('group:workspace:update', {
-      groupCode: group.code,
+      groupCode: group?.code || 'DEFAULT-GROUP',
+      key: groupChecklistKey,
       checklist: workspace.checklist,
       polls: workspace.polls,
       checklistUpdatedAt: workspace.checklistUpdatedAt,
       pollsUpdatedAt: workspace.pollsUpdatedAt,
     }, result => { if (result?.ok && result.workspace) applyGroupWorkspace(result.workspace); });
   }
-  function applyGroupWorkspace(incoming) {
-    if (!incoming || !groupChecklistKey || String(incoming.groupCode || '').toUpperCase() !== String(group?.code || '').toUpperCase()) return;
-    const local = groupWorkspaceState.key === groupChecklistKey ? groupWorkspaceState : fallbackWorkspace;
+  async function applyGroupWorkspace(incoming) {
+    if (!incoming || (incoming.key && incoming.key !== groupChecklistKey) || String(incoming.groupCode || 'DEFAULT-GROUP').toUpperCase() !== String(group?.code || 'DEFAULT-GROUP').toUpperCase()) return;
+    let storedWorkspace = fallbackWorkspace;
+    try {
+      const scope = `group:${groupStorageId}`;
+      const [storedChecklist, storedPolls] = await Promise.all([readEncryptedLocalRecord(groupChecklistKey, [], scope), readEncryptedLocalRecord(groupPollsKey, [], scope)]);
+      storedWorkspace = { ...fallbackWorkspace, checklist: storedChecklist, polls: storedPolls };
+    } catch { /* Keep the current in-memory workspace if encrypted storage is unavailable. */ }
+    const stateIsCurrent = groupWorkspaceState.key === groupChecklistKey;
+    const local = stateIsCurrent && groupWorkspaceState.checklistUpdatedAt >= storedWorkspace.checklistUpdatedAt && groupWorkspaceState.pollsUpdatedAt >= storedWorkspace.pollsUpdatedAt
+      ? groupWorkspaceState
+      : storedWorkspace;
     const remoteChecklistTime = Number(incoming.checklistUpdatedAt) || 0;
     const remotePollsTime = Number(incoming.pollsUpdatedAt) || 0;
     const incomingChecklist = Array.isArray(incoming.checklist) ? incoming.checklist : [];
@@ -871,19 +981,82 @@ export default function App() {
     if (localChecklistIsNewer || localPollsAreNewer) publishGroupWorkspace(merged);
   }
   applyGroupWorkspaceRef.current = applyGroupWorkspace;
+  useEffect(() => {
+    let channel;
+    const receive = incoming => applyGroupWorkspaceRef.current?.(incoming);
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('groundlink-group-workspace');
+        channel.onmessage = event => {
+          const message = event.data;
+          if (message?.key !== groupChecklistKey || (!message.workspace && !message.envelope)) return;
+          const scope = `group:${encodeURIComponent(group?.code || group?.id || 'default-group')}`;
+          void (message.envelope ? decryptLocalRecord(message.envelope, scope) : Promise.resolve(message.workspace)).then(workspace => receive({ ...workspace, key: message.key, groupCode: group?.code || 'DEFAULT-GROUP' })).catch(() => {});
+        };
+      }
+    } catch { /* Storage events remain the local cross-tab fallback. */ }
+    const onStorage = event => {
+      if (![groupChecklistKey, groupPollsKey, groupChecklistTimeKey, groupPollsTimeKey].includes(event.key)) return;
+      const scope = `group:${encodeURIComponent(group?.code || group?.id || 'default-group')}`;
+      void Promise.all([readEncryptedLocalRecord(groupChecklistKey, [], scope), readEncryptedLocalRecord(groupPollsKey, [], scope)]).then(([checklist, polls]) => receive({
+        key: groupChecklistKey, groupCode: group?.code || 'DEFAULT-GROUP', checklist, polls,
+        checklistUpdatedAt: loadTimestamp(groupChecklistTimeKey), pollsUpdatedAt: loadTimestamp(groupPollsTimeKey),
+      })).catch(() => {});
+    };
+    window.addEventListener('storage', onStorage);
+    return () => { channel?.close(); window.removeEventListener('storage', onStorage); };
+  }, [groupChecklistKey, groupPollsKey, groupChecklistTimeKey, groupPollsTimeKey, group?.code]);
+  useEffect(() => {
+    let active = true;
+    const scope = `group:${groupStorageId}`;
+    Promise.all([readEncryptedLocalRecord(groupChecklistKey, [], scope), readEncryptedLocalRecord(groupPollsKey, [], scope)]).then(([checklist, polls]) => {
+      if (!active) return;
+      const saved = { key: groupChecklistKey, checklist: Array.isArray(checklist) ? checklist : [], polls: Array.isArray(polls) ? polls : [], checklistUpdatedAt: loadTimestamp(groupChecklistTimeKey), pollsUpdatedAt: loadTimestamp(groupPollsTimeKey) };
+      setGroupWorkspaceState(current => current.key === groupChecklistKey && (current.checklistUpdatedAt > saved.checklistUpdatedAt || current.pollsUpdatedAt > saved.pollsUpdatedAt) ? current : saved);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [groupChecklistKey, groupPollsKey, groupChecklistTimeKey, groupPollsTimeKey, groupStorageId]);
+  useEffect(() => {
+    if (!group?.localOnly) return;
+    let active = true;
+    const defaultId = encodeURIComponent('default-group');
+    let importedTo = '';
+    try { importedTo = localStorage.getItem('groundlink-default-workspace-migrated-to') || ''; } catch { /* stay local in memory */ }
+    if (importedTo) return undefined;
+    const defaultScope = `group:${defaultId}`;
+    const activeScope = `group:${groupStorageId}`;
+    void Promise.all([
+      readEncryptedLocalRecord(`groundlink-study-checklist:group:${defaultId}`, [], defaultScope),
+      readEncryptedLocalRecord(`groundlink-group-polls:${defaultId}`, [], defaultScope),
+      readEncryptedLocalRecord(groupChecklistKey, [], activeScope),
+      readEncryptedLocalRecord(groupPollsKey, [], activeScope),
+    ]).then(([checklist, polls, activeChecklist, activePolls]) => {
+      if (!active || (!checklist.length && !polls.length)) return;
+      const base = groupWorkspaceState.key === groupChecklistKey ? groupWorkspaceState : { ...groupWorkspace, checklist: activeChecklist, polls: activePolls };
+      const workspace = {
+        ...base, key: groupChecklistKey,
+        checklist: [...base.checklist, ...checklist.filter(item => !base.checklist.some(existing => existing.id === item.id))],
+        polls: [...base.polls, ...polls.filter(item => !base.polls.some(existing => existing.id === item.id))],
+        checklistUpdatedAt: Math.max(base.checklistUpdatedAt, loadTimestamp(`groundlink-group-checklist-updated:${defaultId}`), Date.now()),
+        pollsUpdatedAt: Math.max(base.pollsUpdatedAt, loadTimestamp(`groundlink-group-polls-updated:${defaultId}`), Date.now()),
+      };
+      setGroupWorkspaceState(workspace); persistGroupWorkspace(workspace);
+      try { localStorage.setItem('groundlink-default-workspace-migrated-to', group.code || group.id); } catch { /* local state is already updated */ }
+      publishGroupWorkspace(workspace);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [group?.localOnly, group?.code, group?.id, groupChecklistKey, groupPollsKey, groupStorageId]);
   function savePersonalChecklist(next) {
     setPersonalChecklist(next);
-    try { localStorage.setItem(CHECKLIST_STORAGE_KEY, JSON.stringify(next)); } catch { /* keep tasks in memory for this session */ }
+    void writeEncryptedLocalRecord(CHECKLIST_STORAGE_KEY, next, 'personal-checklist').catch(() => {});
   }
   function saveGroupChecklist(next) {
-    if (!groupChecklistKey) return;
     const workspace = { ...groupWorkspace, key: groupChecklistKey, checklist: next, checklistUpdatedAt: Date.now() };
     setGroupWorkspaceState(workspace);
     persistGroupWorkspace(workspace);
     publishGroupWorkspace(workspace);
   }
   function saveGroupPolls(next) {
-    if (!groupChecklistKey) return;
     const workspace = { ...groupWorkspace, key: groupChecklistKey, polls: next, pollsUpdatedAt: Date.now() };
     setGroupWorkspaceState(workspace);
     persistGroupWorkspace(workspace);
@@ -899,7 +1072,7 @@ export default function App() {
   function addGroupChecklistItem(event) {
     event.preventDefault();
     const text = groupChecklistInput.trim();
-    if (!text || !groupChecklistKey) return;
+    if (!text) return;
     saveGroupChecklist([{ id: `group-task-${globalThis.crypto?.randomUUID?.() || Date.now()}`, text, createdBy: currentUser, createdAt: new Date().toISOString(), completedBy: [] }, ...groupChecklist]);
     setGroupChecklistInput('');
   }
@@ -931,6 +1104,40 @@ export default function App() {
       const canRemove = !groupScoped || !task.createdBy || task.createdBy === currentUser;
       return <li key={task.id} style={{ display: 'flex', alignItems: 'center', gap: 9, padding: 9, border: '1px solid #e1e8df', borderRadius: 7 }}><input type="checkbox" aria-label={`Mark ${task.text} ${checked ? 'not done' : 'done'}`} checked={checked} onChange={() => groupScoped ? toggleGroupTask(task) : saveItems(items.map(item => item.id === task.id ? { ...item, done: !item.done } : item))}/><span style={{ flex: 1, textDecoration: checked ? 'line-through' : 'none', color: checked ? '#829083' : '#344738' }}>{task.text}{groupScoped && <small style={{ display: 'block', color: '#64748b', textDecoration: 'none' }}>Added by {task.createdBy || currentUser}</small>}</span>{canRemove && <button type="button" aria-label={`Remove ${task.text} from ${listName}`} onClick={() => saveItems(items.filter(item => item.id !== task.id))} style={{ border: 0, background: 'transparent', color: '#475569', cursor: 'pointer' }}>Remove</button>}</li>;
     })}</ul> : <p style={{ color: '#64748b', fontSize: 11 }}>No tasks yet.</p>;
+  }
+
+  function renderGroupTaskCard() {
+    return <section aria-label="Group Tasks" className="group-study-card">
+      <div className="group-study-card-heading"><div><div className="eyebrow">SHARED WITH THIS GROUP</div><h2>Group Tasks</h2></div><small>{group?.name || 'Offline group'}</small></div>
+      <form onSubmit={addGroupChecklistItem} className="group-task-form"><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} /><button type="submit" className="button button-primary">Add Task</button><button type="button" className="button button-secondary" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy === currentUser))}>Clear My Tasks</button></form>
+      <p className="group-study-note">Everyone can check tasks. Only the person who added one can remove it.</p>
+      {renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Tasks', { groupScoped: true })}
+    </section>;
+  }
+
+  function renderGroupPollCard() {
+    return <section aria-label="Group Polls" className="group-study-card">
+      <div className="group-study-card-heading"><div><div className="eyebrow">QUICK GROUP VOTE</div><h2>Create Poll</h2></div></div>
+      <form onSubmit={createGroupPoll} className="poll-create-form">
+        <label>Poll Question<input required maxLength={200} value={pollQuestion} onChange={event => setPollQuestion(event.target.value)} placeholder="What should we work on next?" /></label>
+        {pollOptions.map((option, index) => <label key={`poll-option-${index}`}>Option {index + 1}<div className="poll-option-input"><input required maxLength={100} value={option} onChange={event => setPollOptions(current => current.map((item, itemIndex) => itemIndex === index ? event.target.value : item))} placeholder={`Option ${index + 1}`} />{pollOptions.length > 2 && <button type="button" className="button button-secondary" aria-label={`Remove option ${index + 1}`} onClick={() => setPollOptions(current => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>}</div></label>)}
+        {pollOptions.length < 10 && <button type="button" className="button button-secondary poll-add-option" onClick={() => setPollOptions(current => [...current, ''])}>+ Add Option</button>}
+        <button type="submit" className="button button-primary">Create Poll</button>
+      </form>
+      <div className="group-poll-list">{groupPolls.length ? groupPolls.map(poll => {
+        const votes = poll.votes || {};
+        const voters = Object.keys(votes);
+        return <article key={poll.id} className="group-poll-card">
+          <div className="group-study-card-heading"><div><strong>{poll.question}</strong><small>By {poll.createdBy} · {poll.closed ? 'Closed' : 'Open'}</small></div>{poll.createdBy === currentUser && <div className="poll-owner-actions">{!poll.closed && <button type="button" className="button button-secondary" onClick={() => saveGroupPolls(groupPolls.map(item => item.id === poll.id ? { ...item, closed: true } : item))}>Close Poll</button>}<button type="button" className="button button-secondary" onClick={() => saveGroupPolls(groupPolls.filter(item => item.id !== poll.id))}>Delete</button></div>}</div>
+          <div className="poll-results">{poll.options.map(option => {
+            const count = Object.values(votes).filter(votedOption => votedOption === option.id).length;
+            const percent = voters.length ? Math.round(count / voters.length * 100) : 0;
+            const selected = votes[currentUser] === option.id;
+            return <div key={option.id} className="poll-result"><button type="button" aria-pressed={selected} disabled={poll.closed} onClick={() => castPollVote(poll, option.id)} className={`poll-vote-option ${selected ? 'selected' : ''}`}><span>{option.text}</span><strong>{count} · {percent}%</strong></button><div className="poll-bar"><span style={{ width: `${percent}%` }} /></div><small>Voted by: {Object.entries(votes).filter(([, votedOption]) => votedOption === option.id).map(([name]) => name).join(', ') || 'No one yet'}</small></div>;
+          })}</div>
+        </article>;
+      }) : <p className="group-study-note">No polls yet. Create one for your group.</p>}</div>
+    </section>;
   }
 
   function loadSampleData() {
@@ -1132,6 +1339,12 @@ export default function App() {
                 <form onSubmit={addPersonalChecklistItem} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}><input value={personalChecklistInput} onChange={event => setPersonalChecklistInput(event.target.value)} placeholder="Add a personal task" maxLength={140} style={{ ...toolInputStyle, flex: '1 1 220px' }}/><button type="submit" style={toolButtonStyle}>Add Task</button><button type="button" onClick={() => savePersonalChecklist([])} style={toolButtonStyle}>Clear Personal</button></form>
                 {renderChecklistItems(personalChecklist, savePersonalChecklist, 'Personal Checklist')}
               </article>
+              <article style={{ padding: 20, border: '1px solid #d8e0d8', borderRadius: 12, background: '#fff', color: '#111827' }}>
+                <div className="eyebrow">SHARED WITH THIS GROUP</div><h2 style={{ margin: '4px 0 12px', color: '#111827' }}>Group Tasks</h2>
+                <form onSubmit={addGroupChecklistItem} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} style={{ ...toolInputStyle, flex: '1 1 220px' }}/><button type="submit" style={toolButtonStyle}>Add Task</button><button type="button" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy === currentUser))} style={toolButtonStyle}>Clear My Tasks</button></form>
+                <p className="group-study-note">Everyone can check tasks. Only the person who added one can remove it.</p>
+                {renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Tasks', { groupScoped: true })}
+              </article>
             </div>}
           </section>}
 
@@ -1165,12 +1378,7 @@ export default function App() {
                 <div className="section-head"><div><div className="eyebrow">LOCAL PEER LEARNING</div><h2>Group Chat &amp; Files</h2><p className="tab-subtitle">Chat, invite classmates, share files, and send voice notes.</p></div><div className="member-count"><span className="status-pulse" />{membersOnline} online</div></div>
                 <div style={{ display: 'grid', gridTemplateColumns: enterpriseRole === 'Student' ? 'repeat(auto-fit, minmax(min(100%, 360px), 1fr))' : 'minmax(0, 1fr)', gap: 14, alignItems: 'start' }}>
                   <GroupActions onJoined={setActiveGroup} allowJoin={isLocalNetwork} networkNotice={QR_NETWORK_NOTICE} />
-                  {enterpriseRole === 'Student' && <section aria-label="Group Tasks" className="group-study-card">
-                    <div className="group-study-card-heading"><div><div className="eyebrow">SHARED WITH THIS GROUP</div><h2>Group Tasks</h2></div><small>{group.name}</small></div>
-                    <form onSubmit={addGroupChecklistItem} className="group-task-form"><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} /><button type="submit" className="button button-primary">Add Task</button><button type="button" className="button button-secondary" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy === currentUser))}>Clear My Tasks</button></form>
-                    <p className="group-study-note">Everyone can check tasks. Only the person who added one can remove it.</p>
-                    {renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Tasks', { groupScoped: true })}
-                  </section>}
+                  {enterpriseRole === 'Student' && renderGroupTaskCard()}
                 </div>
 
                 {joinError && <div className="chat-error">{joinError}</div>}
@@ -1195,30 +1403,7 @@ export default function App() {
                     <VoicePanel group={group} messages={messages} members={members} connection={connection} speakers={speakers} onVoiceSent={onVoiceSent} currentUser={currentUser} />
                   </div>
                 </section>
-                {enterpriseRole === 'Student' && <div className="group-study-tools-grid">
-                  <section aria-label="Group Polls" className="group-study-card">
-                    <div className="group-study-card-heading"><div><div className="eyebrow">QUICK GROUP VOTE</div><h2>Create Poll</h2></div></div>
-                    <form onSubmit={createGroupPoll} className="poll-create-form">
-                      <label>Poll Question<input required maxLength={200} value={pollQuestion} onChange={event => setPollQuestion(event.target.value)} placeholder="What should we work on next?" /></label>
-                      {pollOptions.map((option, index) => <label key={`poll-option-${index}`}>Option {index + 1}<div className="poll-option-input"><input required maxLength={100} value={option} onChange={event => setPollOptions(current => current.map((item, itemIndex) => itemIndex === index ? event.target.value : item))} placeholder={`Option ${index + 1}`} />{pollOptions.length > 2 && <button type="button" className="button button-secondary" aria-label={`Remove option ${index + 1}`} onClick={() => setPollOptions(current => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>}</div></label>)}
-                      {pollOptions.length < 10 && <button type="button" className="button button-secondary poll-add-option" onClick={() => setPollOptions(current => [...current, ''])}>+ Add Option</button>}
-                      <button type="submit" className="button button-primary">Create Poll</button>
-                    </form>
-                    <div className="group-poll-list">{groupPolls.length ? groupPolls.map(poll => {
-                      const votes = poll.votes || {};
-                      const voters = Object.keys(votes);
-                      return <article key={poll.id} className="group-poll-card">
-                        <div className="group-study-card-heading"><div><strong>{poll.question}</strong><small>By {poll.createdBy} · {poll.closed ? 'Closed' : 'Open'}</small></div>{poll.createdBy === currentUser && <div className="poll-owner-actions">{!poll.closed && <button type="button" className="button button-secondary" onClick={() => saveGroupPolls(groupPolls.map(item => item.id === poll.id ? { ...item, closed: true } : item))}>Close Poll</button>}<button type="button" className="button button-secondary" onClick={() => saveGroupPolls(groupPolls.filter(item => item.id !== poll.id))}>Delete</button></div>}</div>
-                        <div className="poll-results">{poll.options.map(option => {
-                          const count = Object.values(votes).filter(votedOption => votedOption === option.id).length;
-                          const percent = voters.length ? Math.round(count / voters.length * 100) : 0;
-                          const selected = votes[currentUser] === option.id;
-                          return <div key={option.id} className="poll-result"><button type="button" aria-pressed={selected} disabled={poll.closed} onClick={() => castPollVote(poll, option.id)} className={`poll-vote-option ${selected ? 'selected' : ''}`}><span>{option.text}</span><strong>{count} · {percent}%</strong></button><div className="poll-bar"><span style={{ width: `${percent}%` }} /></div><small>Voted by: {Object.entries(votes).filter(([, votedOption]) => votedOption === option.id).map(([name]) => name).join(', ') || 'No one yet'}</small></div>;
-                        })}</div>
-                      </article>;
-                    }) : <p className="group-study-note">No polls yet. Create one for your group.</p>}</div>
-                  </section>
-                </div>}
+                {enterpriseRole === 'Student' && <div className="group-study-tools-grid">{renderGroupPollCard()}</div>}
               </>
             ) : isMessaging ? (
               <section aria-label="Study Pod Chat setup" style={{ maxWidth: 760, margin: '0 auto', padding: 24, border: '1px solid #d8e0d8', borderRadius: 14, background: '#fff' }}>
@@ -1226,6 +1411,7 @@ export default function App() {
                 <h2 style={{ margin: '8px 0', color: '#111827' }}>Group Chat &amp; Files</h2>
                 <p style={{ color: '#475569' }}>Create a group, chat, share files, and send voice notes.</p>
                 <GroupActions onJoined={setActiveGroup} allowJoin={isLocalNetwork} networkNotice={QR_NETWORK_NOTICE} />
+                {enterpriseRole === 'Student' && <div className="group-study-tools-grid" style={{ marginTop: 14 }}>{renderGroupTaskCard()}{renderGroupPollCard()}</div>}
               </section>
             ) : (
               <>
