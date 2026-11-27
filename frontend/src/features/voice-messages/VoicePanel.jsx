@@ -43,7 +43,7 @@ export default function VoicePanel({
           <h2>{group.name}</h2>
         </div>
         <div className={`connection ${connection ? 'is-online' : ''}`}>
-          <span /> {connection ? 'Connected' : 'Reconnecting'}
+          <span /> {connection ? 'Connected' : 'Offline Local Mode'}
         </div>
       </div>
 

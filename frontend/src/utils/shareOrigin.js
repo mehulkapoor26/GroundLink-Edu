@@ -10,6 +10,12 @@ function isLocalHostname(hostname) {
   return octets[0] === 10 || octets[0] === 127 || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31);
 }
 function isIPv4(hostname) { return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname); }
+function isPrivateIPv4(hostname) {
+  if (!isIPv4(hostname)) return false;
+  const octets = hostname.split('.').map(Number);
+  if (octets.some(value => value < 0 || value > 255)) return false;
+  return octets[0] === 10 || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31);
+}
 
 export async function resolveShareOrigin() {
   const { hostname, origin, protocol } = window.location;
@@ -20,15 +26,15 @@ export async function resolveShareOrigin() {
     const response = await fetch(`${origin}/api/network-info`, { cache: 'no-store' });
     if (response.ok) {
       const info = await response.json();
-      liveIPv4 = info.primaryIPv4 || info.addresses?.find(address => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) || '';
+      const candidates = [info.primaryIPv4, ...(Array.isArray(info.addresses) ? info.addresses : [])].filter(isPrivateIPv4);
+      liveIPv4 = candidates[0] || '';
     }
   } catch { /* The current LAN hostname still works when the API is offline. */ }
 
-  // Preserve the exact host a phone/laptop used to reach this app.
-  if (!isLoopback(hostname) && isIPv4(hostname)) return `${protocol}//${hostname}:${port}`;
-  // When opened through localhost, prefer a fresh interface address from the API.
+  // Prefer fresh interface data so a changed Wi-Fi/hotspot address is not reused.
   if (liveIPv4) return `${protocol}//${liveIPv4}:${port}`;
-  if (!isLoopback(hostname)) return `${protocol}//${hostname}:${port}`;
-  // No cached IP fallback: show the current origin if network discovery is unavailable.
-  return `${protocol}//${hostname}:${port}`;
+  // A current private IPv4 host is still valid if the local API is unavailable.
+  if (!isLoopback(hostname) && isPrivateIPv4(hostname)) return `${protocol}//${hostname}:${port}`;
+  // Never create a phone link containing localhost or 127.0.0.1.
+  return '';
 }

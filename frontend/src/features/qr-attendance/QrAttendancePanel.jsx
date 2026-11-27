@@ -31,6 +31,7 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
   const [activeSessions, setActiveSessions] = useState(() => saved?.session && saved.session.isActive !== false && saved.session.status !== 'closed' ? [saved.session] : []);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [qrTargetUrl, setQrTargetUrl] = useState("");
+  const [qrTargetStatus, setQrTargetStatus] = useState('');
   const [copiedQrUrl, setCopiedQrUrl] = useState(false);
 
   const [sessionCode, setSessionCode] = useState(
@@ -105,17 +106,26 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
     if (!session?.sessionCode) {
       setQrDataUrl("");
       setQrTargetUrl("");
+      setQrTargetStatus('');
       return;
     }
     let current = true;
+    setQrDataUrl('');
+    setQrTargetUrl('');
+    setQrTargetStatus('Finding the current phone address…');
     resolveShareOrigin().then(base => {
       if (!current) return;
+      if (!base) {
+        setQrTargetStatus('Connect Mac to Wi-Fi or Hotspot to get a phone LAN IP—never use localhost on a phone');
+        return;
+      }
       const targetUrl = `${base}/?attendance=${encodeURIComponent(session.sessionCode)}&groupId=${encodeURIComponent(groupId || "1")}`;
       setQrTargetUrl(targetUrl);
+      setQrTargetStatus('Attendance link ready for this local network.');
       QRCode.toDataURL(targetUrl, { width: 184, margin: 2, color: { dark: "#0a0d08", light: "#b7f337" } })
         .then(url => current && setQrDataUrl(url))
         .catch(() => current && setQrDataUrl(""));
-    }).catch(() => { if (current) { setQrTargetUrl(''); setQrDataUrl(''); } });
+    }).catch(() => { if (current) { setQrTargetUrl(''); setQrDataUrl(''); setQrTargetStatus('Connect Mac to Wi-Fi or Hotspot to get a phone LAN IP—never use localhost on a phone'); } });
     return () => { current = false; };
   }, [session?.sessionCode, groupId, isLocalNetwork]);
 
@@ -564,6 +574,7 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
               <p style={{ margin: '7px 0 0', fontSize: 11, color: '#9aa392', wordBreak: 'break-word' }}>Make sure both devices are on the same hotspot or local Wi-Fi without client isolation, and open {qrTargetUrl || 'the host LAN address and port'}.</p>
             </div>
           )}
+          {session?.sessionCode && !qrDataUrl && qrTargetStatus && <div role="status" style={{ marginTop: 12, padding: 10, border: '1px solid #6b582e', borderRadius: 7, background: '#201a0d', color: '#f2dfaa', fontSize: 12 }}>{qrTargetStatus}</div>}
 
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 14 }}>
             <button

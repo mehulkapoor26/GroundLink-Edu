@@ -522,6 +522,7 @@ export default function App() {
           if (!mounted) return;
           if (result?.ok) {
             joinedRef.current = true;
+            setConnection(true);
             setJoinError('');
             sessionStorage.setItem('groundlink-name', result.member.name);
             userName.current = result.member.name;
@@ -549,6 +550,7 @@ export default function App() {
             }
             syncAndPublish();
           } else {
+            setConnection(false);
             setJoinError(result?.error || 'Unable to join group');
           }
         });
@@ -596,8 +598,9 @@ export default function App() {
       setMembersOnline(list.length);
     };
 
-    const onConnect    = () => { if (mounted) { setConnection(!group.localOnly); if (!group.localOnly) joinSocketGroup(); } };
+    const onConnect    = () => { if (mounted) { setConnection(false); if (!group.localOnly) joinSocketGroup(); } };
     const onDisconnect = () => { joinedRef.current = false; if (mounted) setConnection(false); };
+    const onConnectError = () => { if (mounted) setConnection(false); };
     const onOnline = () => { syncAndPublish(); };
     const onOffline = () => { resetInterruptedVoiceNotes(group.code, onQueueChange); };
     const onFocus = () => { if (document.visibilityState === 'visible') syncAndPublish(); };
@@ -619,6 +622,7 @@ export default function App() {
     socket.on('members:update', onMemberUpdate);
     socket.on('connect',        onConnect);
     socket.on('disconnect',     onDisconnect);
+    socket.on('connect_error', onConnectError);
     socket.on('voice:speaking', onSpeaking);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -636,6 +640,7 @@ export default function App() {
       socket.off('members:update', onMemberUpdate);
       socket.off('connect',        onConnect);
       socket.off('disconnect',     onDisconnect);
+      socket.off('connect_error', onConnectError);
       socket.off('voice:speaking', onSpeaking);
       localMessageChannel?.close();
       window.removeEventListener('online', onOnline);
