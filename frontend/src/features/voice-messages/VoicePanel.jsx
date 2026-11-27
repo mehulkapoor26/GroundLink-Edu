@@ -39,7 +39,7 @@ export default function VoicePanel({
       {/* ── Header ──────────────────────────────────────────────── */}
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">WALKIE-TALKIE · LIVE CHANNEL</div>
+          <div className="eyebrow">VOICE NOTES · GROUP CHAT</div>
           <h2>{group.name}</h2>
         </div>
         <div className={`connection ${connection ? 'is-online' : ''}`}>
@@ -49,7 +49,7 @@ export default function VoicePanel({
 
       {/* ── Members online ───────────────────────────────────────── */}
       <div className="chat-date">
-        {members.length} {members.length === 1 ? 'MEMBER' : 'MEMBERS'} ONLINE · LOCAL SESSION
+        {members.length} {members.length === 1 ? 'CLASSMATE' : 'CLASSMATES'} ONLINE · THIS GROUP
       </div>
 
       {/* ── JIT Push-to-Talk button ──────────────────────────────── */}
@@ -67,7 +67,7 @@ export default function VoicePanel({
           <div className="empty-chat">
             <span>🎙</span>
             <strong>Channel is clear</strong>
-            <p>Hold the button above to send your first voice message.</p>
+            <p>Hold the button above to send your first voice note.</p>
           </div>
         ) : (
           voiceMessages.map(message => {

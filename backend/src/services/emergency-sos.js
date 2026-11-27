@@ -69,7 +69,7 @@ export async function createSosAlert({ groupCode, category, note, zone, reporter
     Number.isFinite(latitude) && Number.isFinite(longitude) &&
     Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
   const classification = classifySosSeverity({ category: normalizedCategory, zone: normalizedZone, text: normalizedText });
-  const grounding = getRubricGrounding(normalizedCategory);
+  const grounding = await getRubricGrounding(normalizedCategory);
   const normalizedRole = normalizeEnterpriseRole(governanceRole || role);
   const createdAt = new Date().toISOString();
 

@@ -28,10 +28,10 @@ export default function AudioBubble({ message }) {
   const [audioDuration, setAudioDuration] = useState(message.duration || 0);
   const audioRef = useRef(null);
   const statusLabel = message.status === 'synced'
-    ? 'Synced'
+    ? 'Shared'
     : message.status === 'syncing' && globalThis.navigator?.onLine !== false
-      ? 'Syncing…'
-      : 'Pending Sync';
+      ? 'Sharing…'
+      : 'Waiting to share';
 
   const localAudioUrl = useMemo(
     () => message.audioBlob ? URL.createObjectURL(message.audioBlob) : null,

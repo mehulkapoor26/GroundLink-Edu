@@ -43,6 +43,25 @@ export function configureSockets(io) {
         acknowledge({ ok: true, message });
       } catch { acknowledge({ ok: false, error: 'Message could not be saved' }); }
     });
+    socket.on('file:share', async (payload = {}, acknowledge = () => {}) => {
+      const groupCode = socket.data.groupCode;
+      const member = presence.get(groupCode)?.get(socket.id);
+      const fileName = String(payload.fileName || '').trim().slice(0, 160);
+      const dataUrl = String(payload.dataUrl || '');
+      if (!groupCode || !member) return acknowledge({ ok: false, error: 'Join your pod before sharing files' });
+      if (!fileName || !dataUrl.startsWith('data:') || dataUrl.length > 950_000) return acknowledge({ ok: false, error: 'File is too large or could not be read for local sharing' });
+      const message = { id: String(payload.id || createId(10)), type: 'file', groupCode, sender: member.name, fileName, mimeType: String(payload.mimeType || 'application/octet-stream').slice(0, 100), size: Number(payload.size) || 0, dataUrl, createdAt: payload.createdAt || new Date().toISOString() };
+      try {
+        const saved = await updateStore(store => {
+          store.messages ||= [];
+          if (store.messages.some(item => item.id === message.id)) return false;
+          store.messages.push(message);
+          return true;
+        });
+        if (saved) io.to(room(groupCode)).emit('file:shared', message);
+        acknowledge({ ok: true, message });
+      } catch { acknowledge({ ok: false, error: 'File could not be shared right now' }); }
+    });
     socket.on('sos:create', async (payload = {}, acknowledge = () => {}) => {
       const groupCode = socket.data.groupCode;
       const member = presence.get(groupCode)?.get(socket.id);

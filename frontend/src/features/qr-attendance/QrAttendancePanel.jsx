@@ -323,7 +323,7 @@ export default function QrAttendancePanel({ group }) {
 
     setStatus({
       type: "success",
-      text: `Saved attendance-${session.sessionCode}.csv & .json to Downloads.`,
+      text: "Class report files saved to Downloads.",
     });
   }
 
@@ -383,9 +383,9 @@ export default function QrAttendancePanel({ group }) {
               fontWeight: 600,
             }}
           >
-            SESSION & QR CHECK-IN
+            CLASS & LAB CHECK-IN
           </div>
-          <h3 style={{ margin: "4px 0 0", fontSize: 20 }}>QR Attendance</h3>
+          <h3 style={{ margin: "4px 0 0", fontSize: 20 }}>Class Check-In</h3>
         </div>
         {session && (
           <button type="button" onClick={handleResetSession} style={secondaryBtnStyle}>
@@ -417,14 +417,14 @@ export default function QrAttendancePanel({ group }) {
 
       <form onSubmit={handleCreateSession} style={{ marginBottom: 24 }}>
         <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10, color: "#dce3d5" }}>
-          Start Attendance Session
+          Start a Check-In
         </div>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <input
             type="number"
             value={groupId}
             onChange={(e) => setGroupId(e.target.value)}
-            placeholder="Group ID"
+            placeholder="Group number"
             style={{ ...inputStyle, width: 110 }}
           />
           <input
@@ -435,7 +435,7 @@ export default function QrAttendancePanel({ group }) {
             style={{ ...inputStyle, flex: 1, minWidth: 200 }}
           />
           <button type="submit" disabled={loading} style={primaryBtnStyle}>
-            Create Session & QR
+            Create Session &amp; QR
           </button>
         </div>
       </form>
@@ -508,7 +508,7 @@ export default function QrAttendancePanel({ group }) {
               disabled={loading}
               style={secondaryBtnStyle}
             >
-              Refresh ({attendees.length})
+              Refresh List ({attendees.length})
             </button>
             <button
               type="button"
@@ -524,13 +524,13 @@ export default function QrAttendancePanel({ group }) {
               disabled={!session}
               style={secondaryBtnStyle}
             >
-              Save CSV + JSON
+              Download Class Report
             </button>
           </div>
 
           <div style={{ marginTop: 16 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: "#b9c2b0" }}>
-              Checked-in Members
+          Checked-In Students
             </div>
             {attendees.length === 0 ? (
               <p style={{ margin: "6px 0 0", color: "#8d9685", fontSize: 14 }}>
@@ -554,21 +554,21 @@ export default function QrAttendancePanel({ group }) {
 
       <form onSubmit={handleCheckIn}>
         <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10, color: "#dce3d5" }}>
-          Member Check-In
+          Student Check-In
         </div>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <input
             type="text"
             value={sessionCode}
             onChange={(e) => setSessionCode(e.target.value.toUpperCase())}
-            placeholder="Session Code"
+            placeholder="Check-In Code"
             style={{ ...inputStyle, width: 150 }}
           />
           <input
             type="text"
             value={memberName}
             onChange={(e) => setMemberName(e.target.value)}
-            placeholder="Member Name"
+            placeholder="Student Name"
             style={{ ...inputStyle, flex: 1, minWidth: 220 }}
           />
           <button type="submit" disabled={loading} style={primaryBtnStyle}>

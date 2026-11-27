@@ -16,6 +16,32 @@ import RadioMode from '../voice-messages/RadioMode.jsx';
 
 const initials = name => name.split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
 const NAME_STORAGE_KEY = 'groundlink-display-name';
+const FILE_LIMIT_BYTES = 500 * 1024;
+const FILES_STORAGE_KEY = groupCode => `groundlink-shared-files:${encodeURIComponent(groupCode)}`;
+const FILE_QUEUE_KEY = groupCode => `groundlink-file-outbox:${encodeURIComponent(groupCode)}`;
+const FILE_ACCEPT = '.pdf,.ppt,.pptx,.xls,.xlsx,.csv,.doc,.docx,.txt,image/*';
+
+function readList(key) { try { const data = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(data) ? data : []; } catch { return []; } }
+function saveLocalFile(groupCode, file) {
+  const key = FILES_STORAGE_KEY(groupCode);
+  const files = readList(key);
+  if (files.some(item => item.id === file.id)) return true;
+  const usedBytes = files.reduce((sum, item) => sum + String(item.dataUrl || '').length, 0);
+  if (usedBytes + file.dataUrl.length > 3_500_000) return false;
+  try { localStorage.setItem(key, JSON.stringify([...files, file])); return true; } catch { return false; }
+}
+function sendSharedFile(groupCode, file) {
+  socket.timeout(5000).emit('file:share', file, (timeoutError, result) => {
+    if (!timeoutError && result?.ok) {
+      try { localStorage.setItem(FILE_QUEUE_KEY(groupCode), JSON.stringify(readList(FILE_QUEUE_KEY(groupCode)).filter(item => item.id !== file.id))); } catch { /* Local copy stays saved. */ }
+      return;
+    }
+    try {
+      const queue = readList(FILE_QUEUE_KEY(groupCode));
+      if (!queue.some(item => item.id === file.id)) localStorage.setItem(FILE_QUEUE_KEY(groupCode), JSON.stringify([...queue, file]));
+    } catch { /* File remains in the local file list and chat state. */ }
+  });
+}
 
 function loadSavedName() {
   try {
@@ -34,6 +60,7 @@ export default function MessagePanel({
   onVoiceSent,
   currentUser,
   onUserNameChange,
+  onFileCreated,
 }) {
   const [text, setText] = useState('');
   const [displayName, setDisplayName] = useState(() => currentUser || loadSavedName());
@@ -61,6 +88,43 @@ export default function MessagePanel({
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  useEffect(() => {
+    messages.filter(message => message.type === 'file').forEach(message => saveLocalFile(group.code, message));
+  }, [messages, group.code]);
+
+  useEffect(() => {
+    const flush = () => {
+      const queue = readList(FILE_QUEUE_KEY(group.code));
+      for (const file of queue) sendSharedFile(group.code, file);
+    };
+    socket.on('connect', flush);
+    if (socket.connected) flush();
+    return () => socket.off('connect', flush);
+  }, [group.code]);
+
+  function attachFile(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.size > FILE_LIMIT_BYTES) { setError('Choose a file smaller than 500 KB for offline sharing.'); return; }
+    const reader = new FileReader();
+    reader.onerror = () => setError('This file could not be read.');
+    reader.onload = () => {
+      const record = { id: globalThis.crypto?.randomUUID?.() || `file-${Date.now()}-${Math.random().toString(36).slice(2)}`, type: 'file', groupCode: group.code, sender: activeUser || 'Student', fileName: file.name, mimeType: file.type || 'application/octet-stream', size: file.size, dataUrl: String(reader.result), createdAt: new Date().toISOString(), syncStatus: socket.connected ? 'SHARED_LOCAL_NETWORK' : 'SAVED_ON_DEVICE' };
+      if (!saveLocalFile(group.code, record)) { setError('Device storage is full. Save or remove older shared files before adding this one.'); return; }
+      setError('');
+      onFileCreated?.(record);
+      if (socket.connected && !group.localOnly) {
+        sendSharedFile(group.code, record);
+      } else {
+        const queue = readList(FILE_QUEUE_KEY(group.code));
+        if (!queue.some(item => item.id === record.id)) localStorage.setItem(FILE_QUEUE_KEY(group.code), JSON.stringify([...queue, record]));
+        setError('Saved on this device. It will share when the local network reconnects.');
+      }
+    };
+    reader.readAsDataURL(file);
+  }
 
   function send(event) {
     event.preventDefault();
@@ -140,7 +204,14 @@ export default function MessagePanel({
                     })}
                   </time>
                 </div>
-                {message.type === 'voice' ? (
+                {message.type === 'file' ? (
+                  <div style={{ display: 'grid', gap: 6, minWidth: 210, padding: 10, border: '1px solid #354638', borderRadius: 8, background: '#111811', color: '#e6eee7' }}>
+                    {message.mimeType?.startsWith('image/') && <img src={message.dataUrl} alt={message.fileName} style={{ maxWidth: 280, maxHeight: 200, objectFit: 'contain', borderRadius: 5 }} />}
+                    <strong style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{message.fileName}</strong>
+                    <small style={{ color: '#aab8aa' }}>{Math.max(1, Math.round(message.size / 1024))} KB · Saved locally on this device</small>
+                    <a href={message.dataUrl} download={message.fileName} style={{ display: 'inline-flex', justifyContent: 'center', padding: '7px 10px', borderRadius: 5, background: '#88e636', color: '#0b110c', textDecoration: 'none', fontSize: 11, fontWeight: 800 }}>Save to Device</a>
+                  </div>
+                ) : message.type === 'voice' ? (
                   <AudioBubble message={message} />
                 ) : (
                   <>
@@ -160,6 +231,9 @@ export default function MessagePanel({
 
       {/* Text composer */}
       <form className="composer" onSubmit={send}>
+        <label title="Attach a file" style={{ display: 'inline-flex', alignItems: 'center', padding: '0 10px', border: '1px solid #2c3a30', borderRadius: 8, color: '#d6f5b1', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap' }}>＋ File
+          <input type="file" accept={FILE_ACCEPT} onChange={attachFile} style={{ display: 'none' }} />
+        </label>
         <input
           value={text}
           onChange={e => setText(e.target.value)}

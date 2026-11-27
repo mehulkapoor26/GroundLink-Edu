@@ -52,8 +52,8 @@ export default function AdminDashboard() {
         background: 'linear-gradient(112deg, #101811 0%, #0d130e 100%)'
       }}
     >
-      <div className="eyebrow">ADMINISTRATION / LIVE DATA</div>
-      <h2 style={{ margin: '8px 0 18px', fontSize: '22px' }}>Platform overview</h2>
+      <div className="eyebrow">DEAN REPORT</div>
+      <h2 style={{ margin: '8px 0 18px', fontSize: '22px' }}>Class Overview</h2>
 
       {loading && <p style={{ color: '#849087' }}>Loading stats...</p>}
       {error && <p style={{ color: '#f19a82' }}>{error}</p>}
@@ -67,7 +67,7 @@ export default function AdminDashboard() {
           }}
         >
           <div style={{ padding: '20px', border: '1px solid #303a32', borderRadius: '8px', background: '#0d120e' }}>
-            <span style={{ color: '#849087', fontSize: '9px', letterSpacing: '1.2px' }}>TOTAL GROUPS</span>
+            <span style={{ color: '#849087', fontSize: '9px', letterSpacing: '1.2px' }}>CLASS GROUPS</span>
             <strong style={{ display: 'block', marginTop: '8px', color: '#bbff4a', fontSize: '32px' }}>
               {stats.totalGroups}
             </strong>

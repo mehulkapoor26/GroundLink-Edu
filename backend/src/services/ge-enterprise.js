@@ -6,12 +6,15 @@ export const GE_SOURCE = 'Google Cloud Gemini Enterprise — Local Offline Groun
 export const ENTERPRISE_MODE = 'Offline-First GE Local Grounding';
 const auditFile = resolve('backend/src/data/ge-audit.json');
 const doubtsFile = resolve('backend/src/data/ge-doubts.json');
-const rubricStore = {
-  'DSA & Coding': { rubricRef: 'GE-DSA-CORE-01', checkpoints: ['State the input constraints and expected complexity.', 'Trace boundary cases before implementing.', 'Test correctness with a small hand-worked example.'], hint: 'Which input constraint rules out a simple approach, and what invariant would your chosen data structure preserve?' },
-  'Lab Hardware': { rubricRef: 'GE-LAB-HW-01', checkpoints: ['Identify the component and its rated operating range.', 'Check wiring, polarity, and instrument calibration.', 'Record observations and follow lab safety procedure.'], hint: 'What measurement would distinguish a wiring fault from a component configured outside its rated range?' },
-  'Fieldwork Checkpoint': { rubricRef: 'GE-STEM-FIELD-01', checkpoints: ['Record location, time, and observation conditions.', 'Separate measured evidence from interpretation.', 'Repeat or cross-check observations where practical.'], hint: 'Which observation can you repeat or compare with a second sample to test your current interpretation?' },
-  'Mentor / TA Help': { rubricRef: 'GE-MENTOR-SUPPORT-01', checkpoints: ['Describe the goal and current attempt.', 'Share the smallest reproducible blocker.', 'Explain what has already been tested.'], hint: 'What is the smallest step that still fails, and what did you expect to happen at that step?' },
+const defaultRubrics = {
+  'DSA & Coding': { rubricRef: 'GE-DSA-CORE-01', module: 'Algorithms & Data Structures', checkpoints: ['State the input constraints and expected complexity.', 'Trace boundary cases before implementing.', 'Test correctness with a small hand-worked example.'], promptRule: 'Ask which input constraint rules out a simple approach and what invariant the chosen data structure preserves.', hint: 'Which input constraint rules out a simple approach, and what invariant would your chosen data structure preserve?' },
+  'Lab Hardware': { rubricRef: 'GE-LAB-HW-01', module: 'Electronics & Instrumentation Lab', checkpoints: ['Identify the component and its rated operating range.', 'Check wiring, polarity, and instrument calibration.', 'Record observations and follow lab safety procedure.'], promptRule: 'Ask what measurement would distinguish a wiring fault from a component outside its rated range.', hint: 'What measurement would distinguish a wiring fault from a component configured outside its rated range?' },
+  'Fieldwork Checkpoint': { rubricRef: 'GE-STEM-FIELD-01', module: 'STEM Field Methods', checkpoints: ['Record location, time, and observation conditions.', 'Separate measured evidence from interpretation.', 'Repeat or cross-check observations where practical.'], promptRule: 'Ask which observation can be repeated or compared with a second sample to test the interpretation.', hint: 'Which observation can you repeat or compare with a second sample to test your current interpretation?' },
+  'Mentor / TA Help': { rubricRef: 'GE-MENTOR-SUPPORT-01', module: 'Peer Instruction & Lab Support', checkpoints: ['Describe the goal and current attempt.', 'Share the smallest reproducible blocker.', 'Explain what has already been tested.'], promptRule: 'Ask for the smallest failing step and the student’s expected result before suggesting a solution.', hint: 'What is the smallest step that still fails, and what did you expect to happen at that step?' },
 };
+const rubricStore = structuredClone(defaultRubrics);
+const rubricsFile = resolve('backend/src/data/ge-rubrics.json');
+let rubricsLoaded = false;
 
 let auditCache = [];
 let auditLoaded = false;
@@ -22,9 +25,44 @@ let doubtsLoaded = false;
 let syncQueue = [];
 const roles = new Set(['Student', 'TA / Lab Mentor', 'Faculty / Dean Admin']);
 
-export function getRubricGrounding(category = '') {
+async function loadRubrics() {
+  if (rubricsLoaded) return;
+  try {
+    const saved = JSON.parse(await readFile(rubricsFile, 'utf8'));
+    for (const [category, rubric] of Object.entries(saved)) if (defaultRubrics[category]) rubricStore[category] = { ...rubric };
+  } catch { /* Built-in rubrics remain available offline. */ }
+  rubricsLoaded = true;
+}
+
+export async function listEnterpriseRubrics() {
+  await loadRubrics();
+  return Object.entries(rubricStore).map(([category, rubric]) => ({ category, ...structuredClone(rubric) }));
+}
+
+export async function updateEnterpriseRubric({ category, rubricRef, module, checkpoints, promptRule, hint, actor = 'Educator', role = 'TA / Lab Mentor' } = {}) {
+  await loadRubrics();
+  if (!defaultRubrics[category]) return { error: 'Choose a valid rubric category' };
+  const current = rubricStore[category];
+  const nextCheckpoints = Array.isArray(checkpoints) ? checkpoints.map(item => String(item || '').trim()).filter(Boolean).slice(0, 40) : current.checkpoints;
+  if (!nextCheckpoints.length) return { error: 'A rubric must contain at least one checkpoint' };
+  const next = {
+    rubricRef: String(rubricRef || current.rubricRef).trim().slice(0, 80),
+    module: String(module || current.module).trim().slice(0, 120),
+    checkpoints: nextCheckpoints,
+    promptRule: String(promptRule || current.promptRule || current.hint).trim().slice(0, 500),
+    hint: String(hint || promptRule || current.hint).trim().slice(0, 500),
+    updatedAt: new Date().toISOString(),
+  };
+  rubricStore[category] = next;
+  try { await mkdir(dirname(rubricsFile), { recursive: true }); await writeFile(rubricsFile, JSON.stringify(rubricStore, null, 2)); } catch { /* In-memory store remains available. */ }
+  await recordEnterpriseAudit({ actor, role, action: 'GE_RUBRIC_CHECKPOINT_UPDATED', rubricRef: next.rubricRef, details: { category, module, checkpointCount: next.checkpoints.length } });
+  return { category, ...structuredClone(next) };
+}
+
+export async function getRubricGrounding(category = '') {
+  await loadRubrics();
   const rubric = rubricStore[category] || rubricStore['Mentor / TA Help'];
-  return { groundedHint: rubric.hint, rubricRef: rubric.rubricRef, enterpriseSource: GE_SOURCE, rubricCheckpoints: [...rubric.checkpoints] };
+  return { groundedHint: rubric.hint, rubricRef: rubric.rubricRef, enterpriseSource: GE_SOURCE, rubricCheckpoints: [...rubric.checkpoints], rubricModule: rubric.module, rubricPromptRule: rubric.promptRule };
 }
 
 export function normalizeEnterpriseRole(role) { return roles.has(role) ? role : 'Student'; }
@@ -93,17 +131,21 @@ export async function listEnterpriseDoubts() { await loadDoubts(); return [...do
 
 export async function submitEnterpriseDoubt(input = {}) {
   const category = String(input.category || '').trim();
+  await loadRubrics();
   if (!rubricStore[category]) return { error: 'Choose a valid rubric category' };
   const id = String(input.id || `doubt-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`).slice(0, 100);
   const operation = doubtTail.then(async () => {
     await loadDoubts();
     const existing = doubtsCache.find(item => item.id === id);
     if (existing) return existing;
-    const grounding = getRubricGrounding(category);
+    const grounding = { ...await getRubricGrounding(category), ...(input.rubricRef ? { rubricRef: String(input.rubricRef).slice(0, 80) } : {}), ...(input.groundedHint ? { groundedHint: String(input.groundedHint).slice(0, 500) } : {}), ...(input.rubricCheckpoints ? { rubricCheckpoints: input.rubricCheckpoints } : {}) };
     const now = new Date().toISOString();
     const doubt = {
       id, studentName: String(input.studentName || input.actor || 'Student').trim().slice(0, 80) || 'Student',
       category, doubtText: String(input.doubtText || '').trim().slice(0, 1000), ...grounding,
+      rubricCheckpoint: String(input.rubricCheckpoint || grounding.rubricCheckpoints?.[0] || '').slice(0, 500),
+      rubricModule: String(input.rubricModule || grounding.rubricModule || '').slice(0, 120),
+      rubricPromptRule: String(input.rubricPromptRule || grounding.rubricPromptRule || '').slice(0, 500),
       status: 'open', teacherAnswer: '', teacherName: '', createdAt: now, updatedAt: now,
       syncStatus: 'QUEUED_OFFLINE_GE_SYNC',
     };

@@ -1,8 +1,16 @@
 import { Router } from 'express';
-import { answerEnterpriseDoubt, getEnterpriseAudit, getEnterpriseStatus, listEnterpriseDoubts, normalizeEnterpriseRole, submitEnterpriseDoubt } from '../services/ge-enterprise.js';
+import { answerEnterpriseDoubt, getEnterpriseAudit, getEnterpriseStatus, listEnterpriseDoubts, listEnterpriseRubrics, normalizeEnterpriseRole, submitEnterpriseDoubt, updateEnterpriseRubric } from '../services/ge-enterprise.js';
 
 const router = Router();
 router.get('/status', async (_req, res) => res.json(await getEnterpriseStatus()));
+router.get('/rubrics', async (_req, res) => res.json(await listEnterpriseRubrics()));
+router.put('/rubrics', async (req, res) => {
+  const role = normalizeEnterpriseRole(req.get('x-enterprise-role'));
+  if (role === 'Student') return res.status(403).json({ error: 'TA / Lab Mentor or Faculty / Dean Admin role required to update rubrics' });
+  const result = await updateEnterpriseRubric({ ...req.body, actor: req.get('x-enterprise-actor') || 'Educator', role });
+  if (result.error) return res.status(400).json({ error: result.error });
+  res.json(result);
+});
 router.get('/audit', async (req, res) => {
   const role = normalizeEnterpriseRole(req.get('x-enterprise-role'));
   if (role === 'Student') return res.status(403).json({ error: 'Audit log access requires TA / Lab Mentor or Faculty / Dean Admin role' });
