@@ -1,6 +1,8 @@
 const SECRET_KEY = 'groundlink-offline-vault-key-v1';
 const writeQueues = new Map();
 const encoder = new TextEncoder();
+let backupDbHooks;
+export function configureBackupDbHooks(hooks) { backupDbHooks = hooks; }
 
 function bytesToBase64(bytes) {
   let binary = '';
@@ -42,7 +44,7 @@ function decodeBlobs(value) {
 }
 
 export async function encryptLocalRecord(value, scope = 'default') {
-  if (!globalThis.crypto?.subtle) return { version: 1, algorithm: 'PLAIN_OFFLINE_FALLBACK', value };
+  if (!globalThis.crypto?.subtle) throw new Error('Web Crypto is unavailable; encrypted local storage is disabled.');
   const plaintext = encoder.encode(JSON.stringify(await encodeBlobs(value)));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await getAesKey(scope);
@@ -54,8 +56,8 @@ export async function encryptLocalRecord(value, scope = 'default') {
 }
 
 export async function decryptLocalRecord(envelope, scope = 'default') {
-  if (envelope?.algorithm === 'PLAIN_OFFLINE_FALLBACK') return envelope.value;
-  if (envelope?.algorithm !== 'AES-GCM' || !globalThis.crypto?.subtle) return envelope;
+  if (envelope?.algorithm !== 'AES-GCM' || envelope?.version !== 1 || !globalThis.crypto?.subtle) throw new Error('Offline record is malformed or uses an unsupported encryption format.');
+  if (!envelope.iv || !envelope.ciphertext || !envelope.integrity) throw new Error('Offline record integrity check failed: encryption metadata is incomplete.');
   const key = await getAesKey(scope);
   const plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBytes(envelope.iv) }, key, base64ToBytes(envelope.ciphertext)));
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', plaintext));
@@ -76,11 +78,46 @@ export async function writeEncryptedLocalRecord(storageKey, value, scope = stora
 }
 
 export async function readEncryptedLocalRecord(storageKey, fallback, scope = storageKey) {
-  const raw = localStorage.getItem(storageKey);
+  let raw;
+  try { raw = localStorage.getItem(storageKey); } catch { return fallback; }
   if (!raw) return fallback;
-  const parsed = JSON.parse(raw);
-  const value = await decryptLocalRecord(parsed, scope);
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { const error = new Error(`Offline record integrity warning: “${storageKey}” contains invalid data.`); globalThis.dispatchEvent?.(new CustomEvent('groundlink-integrity-warning', { detail: error.message })); throw error; }
+  let value;
+  try { value = await decryptLocalRecord(parsed, scope); }
+  catch (cause) { const error = new Error(`Offline record integrity warning: “${storageKey}” could not be verified. ${cause.message}`); globalThis.dispatchEvent?.(new CustomEvent('groundlink-integrity-warning', { detail: error.message })); throw error; }
   // Old local records were plain JSON; rewrite those as an authenticated envelope.
   if (!parsed?.algorithm) await writeEncryptedLocalRecord(storageKey, value, scope);
   return value;
+}
+
+export async function createEncryptedBackup(passphrase) {
+  if (!passphrase || passphrase.length < 8) throw new Error('Use a backup passphrase with at least 8 characters.');
+  const entries = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (key) entries.push([key, localStorage.getItem(key)]);
+  }
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const material = await crypto.subtle.importKey('raw', encoder.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 250000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const indexedDb = await backupDbHooks?.export?.() || {};
+  const plain = encoder.encode(JSON.stringify({ version: 1, entries, indexedDb }));
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+  return { format: 'groundlink-encrypted-backup', version: 1, salt: bytesToBase64(salt), iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(ciphertext)), integrity: bytesToBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', plain))) };
+}
+
+export async function restoreEncryptedBackup(backup, passphrase) {
+  if (backup?.format !== 'groundlink-encrypted-backup' || backup.version !== 1) throw new Error('Unsupported or malformed backup file.');
+  const material = await crypto.subtle.importKey('raw', encoder.encode(passphrase || ''), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: base64ToBytes(backup.salt), iterations: 250000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBytes(backup.iv) }, key, base64ToBytes(backup.ciphertext)));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', plain));
+  const expected = base64ToBytes(backup.integrity || '');
+  if (digest.length !== expected.length || digest.some((byte, i) => byte !== expected[i])) throw new Error('Backup integrity check failed.');
+  const parsed = JSON.parse(new TextDecoder().decode(plain));
+  if (parsed.version !== 1 || !Array.isArray(parsed.entries) || parsed.entries.some(row => !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || typeof row[1] !== 'string')) throw new Error('Backup contents are malformed.');
+  for (const [storageKey, value] of parsed.entries) localStorage.setItem(storageKey, value);
+  await backupDbHooks?.restore?.(parsed.indexedDb || {});
 }

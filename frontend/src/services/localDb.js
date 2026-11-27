@@ -43,7 +43,11 @@ async function sealDbRecord(record, collection) {
 }
 async function openDbRecord(record) {
   if (!record?.__groundlinkEncryptedRecord) return record;
-  return decryptLocalRecord(record.__groundlinkEncryptedRecord, record.__groundlinkScope);
+  try { return await decryptLocalRecord(record.__groundlinkEncryptedRecord, record.__groundlinkScope); }
+  catch (error) {
+    globalThis.dispatchEvent?.(new CustomEvent('groundlink-integrity-warning', { detail: `A locally stored ${record.__groundlinkScope || 'group'} record failed its integrity check and was withheld. ${error.message}` }));
+    return null;
+  }
 }
 
 export function mergeMessages(...lists) {
@@ -74,7 +78,7 @@ export async function getCachedMessages(groupCode) {
       requestResult(tx.objectStore('voiceNotes').getAll()),
     ]);
     const decoded = await Promise.all([...messages, ...voiceNotes].map(openDbRecord));
-    return mergeMessages(decoded.slice(0, messages.length), decoded.slice(messages.length))
+    return mergeMessages(decoded.slice(0, messages.length).filter(Boolean), decoded.slice(messages.length).filter(Boolean))
       .filter(message => message.groupCode === groupCode)
       .map(message => message.type === 'voice' && !message.status ? { ...message, status: 'synced' } : message);
   } finally { db.close(); }
@@ -113,7 +117,7 @@ export async function getVoiceNotes(groupCode) {
   const db = await openDb();
   try {
     const notes = await Promise.all((await requestResult(db.transaction('voiceNotes').objectStore('voiceNotes').getAll())).map(openDbRecord));
-    return notes.filter(note => !groupCode || note.groupCode === groupCode)
+    return notes.filter(Boolean).filter(note => !groupCode || note.groupCode === groupCode)
       .sort((a, b) => String(a.timestamp || a.createdAt || '').localeCompare(String(b.timestamp || b.createdAt || '')));
   } finally { db.close(); }
 }
@@ -123,7 +127,7 @@ export async function getVoiceNote(id) {
   const db = await openDb();
   try {
     const notes = await Promise.all((await requestResult(db.transaction('voiceNotes').objectStore('voiceNotes').getAll())).map(openDbRecord));
-    return notes.find(note => note.id === id || note.clientMessageId === id || note.clientId === id) || null;
+    return notes.filter(Boolean).find(note => note.id === id || note.clientMessageId === id || note.clientId === id) || null;
   } finally { db.close(); }
 }
 
@@ -144,7 +148,7 @@ export async function getCachedGroup(groupId) {
   const db = await openDb();
   try {
     const groups = await Promise.all((await requestResult(db.transaction('groups').objectStore('groups').getAll())).map(openDbRecord));
-    return groups.find(group => String(group.id) === String(groupId)) || null;
+    return groups.filter(Boolean).find(group => String(group.id) === String(groupId)) || null;
   }
   finally { db.close(); }
 }
@@ -154,6 +158,29 @@ export async function getCachedGroupByCode(code) {
   const db = await openDb();
   try {
     const groups = await Promise.all((await requestResult(db.transaction('groups').objectStore('groups').getAll())).map(openDbRecord));
-    return groups.find(group => String(group.code).toUpperCase() === String(code).toUpperCase()) || null;
+    return groups.filter(Boolean).find(group => String(group.code).toUpperCase() === String(code).toUpperCase()) || null;
   } finally { db.close(); }
+}
+
+export async function exportLocalDbRecords() {
+  if (!globalThis.indexedDB) return {};
+  const db = await openDb();
+  try {
+    const names = ['messages', 'voiceNotes', 'groups'].filter(name => db.objectStoreNames.contains(name));
+    const tx = db.transaction(names, 'readonly');
+    const result = {};
+    await Promise.all(names.map(async name => { result[name] = await requestResult(tx.objectStore(name).getAll()); }));
+    return result;
+  } finally { db.close(); }
+}
+
+export async function restoreLocalDbRecords(records) {
+  if (!globalThis.indexedDB || !records || typeof records !== 'object') return;
+  const valid = ['messages', 'voiceNotes', 'groups'].filter(name => Array.isArray(records[name]));
+  if (!valid.length) return;
+  await runTransaction(valid, 'readwrite', tx => {
+    for (const name of valid) for (const record of records[name]) {
+      if (record && typeof record.id === 'string' && record.__groundlinkEncryptedRecord) tx.objectStore(name).put(record);
+    }
+  });
 }

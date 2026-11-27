@@ -22,13 +22,14 @@ import { features } from '../utils/features.js';
 import { api } from '../services/api.js';
 import { socket } from '../services/socket.js';
 import {
-  cacheGroup, cacheMessage, getCachedGroup, getCachedGroupByCode,
+  cacheGroup, cacheMessage, exportLocalDbRecords, getCachedGroup, getCachedGroupByCode,
   getCachedMessages, getVoiceNote, mergeMessages, updateVoiceNote,
+  restoreLocalDbRecords,
 } from '../services/localDb.js';
 import {
   broadcastPendingVoiceNotes, resetInterruptedVoiceNotes, syncPendingVoiceNotes,
 } from '../services/voiceNotes.js';
-import { decryptLocalRecord, encryptLocalRecord, readEncryptedLocalRecord, writeEncryptedLocalRecord } from '../services/offlineCrypto.js';
+import { configureBackupDbHooks, createEncryptedBackup, decryptLocalRecord, encryptLocalRecord, readEncryptedLocalRecord, restoreEncryptedBackup, writeEncryptedLocalRecord } from '../services/offlineCrypto.js';
 
 const ACTIVE_GROUP_KEY = 'groundlink-active-group-id';
 const GE_AUDIT_KEY = 'groundlink-ge-enterprise-audit';
@@ -258,6 +259,22 @@ export default function App() {
   const [cohortSummary, setCohortSummary] = useState([]);
   const [mobileNav, setMobileNav]     = useState(false);
   const [joinError, setJoinError]     = useState('');
+  const [integrityWarning, setIntegrityWarning] = useState('');
+  const [backupStatus, setBackupStatus] = useState('');
+  useEffect(() => { configureBackupDbHooks({ export: exportLocalDbRecords, restore: restoreLocalDbRecords }); }, []);
+  useEffect(() => { const handler = event => setIntegrityWarning(event.detail || 'Local data integrity could not be verified.'); window.addEventListener('groundlink-integrity-warning', handler); return () => window.removeEventListener('groundlink-integrity-warning', handler); }, []);
+  async function exportBackup() {
+    const passphrase = window.prompt('Choose a backup passphrase (8 or more characters). You will need it to restore this backup:');
+    if (!passphrase) return;
+    try { const backup = await createEncryptedBackup(passphrase); const blob = new Blob([JSON.stringify(backup)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'groundlink-encrypted-backup.json'; link.click(); URL.revokeObjectURL(url); setBackupStatus('Encrypted backup exported. Keep your passphrase safe.'); }
+    catch (error) { setBackupStatus(error.message || 'Backup export failed.'); }
+  }
+  async function importBackup(event) {
+    const file = event.target.files?.[0]; event.target.value = ''; if (!file) return;
+    const passphrase = window.prompt('Enter the backup passphrase:'); if (!passphrase) return;
+    try { await restoreEncryptedBackup(JSON.parse(await file.text()), passphrase); setBackupStatus('Backup restored. Reload GroundLink Edu to load the restored data.'); }
+    catch (error) { setBackupStatus(error.message || 'Backup restore failed.'); }
+  }
   const [currentUser, setCurrentUser] = useState(() => {
     const guestName = `Guest ${Math.floor(10 + Math.random() * 89)}`;
     try {
@@ -1224,6 +1241,12 @@ export default function App() {
         </header>
 
         <div className="page-content">
+          <section aria-label="Offline data backup" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+            <button type="button" onClick={exportBackup} className="button button-secondary">Export Encrypted Backup</button>
+            <label className="button button-secondary" style={{ cursor: 'pointer' }}>Restore Encrypted Backup<input type="file" accept="application/json,.json" onChange={importBackup} hidden /></label>
+            {backupStatus && <small role="status">{backupStatus}</small>}
+          </section>
+          {integrityWarning && <div role="alert" style={{ marginBottom: 12, padding: 12, border: '1px solid #b42318', borderRadius: 6, background: '#fff1f0', color: '#8a1c13' }}><strong>Data integrity warning:</strong> {integrityWarning}</div>}
           {/* ── Hero (always visible) ────────────────────────── */}
           {!isMessaging && !isGePortal && !isRubricVault && !isLabConsole && <section className="hero">
             <div>
