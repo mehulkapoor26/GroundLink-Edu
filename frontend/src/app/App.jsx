@@ -33,6 +33,26 @@ import CampusVectorNav from "../components/CampusVectorNav";
 
 const ACTIVE_GROUP_KEY = 'groundlink-active-group-id';
 const GE_AUDIT_KEY = 'groundlink-ge-enterprise-audit';
+const GE_DOUBTS_KEY = 'groundlink-ge-doubts';
+const GE_DOUBT_OUTBOX_KEY = 'groundlink-ge-doubt-outbox';
+const GE_CATEGORIES = ['DSA & Coding', 'Lab Hardware', 'Fieldwork Checkpoint', 'Mentor / TA Help'];
+const GE_RUBRIC_PREVIEW = {
+  'DSA & Coding': { rubricRef: 'GE-DSA-CORE-01', hint: 'Which input constraint rules out a simple approach, and what invariant would your chosen data structure preserve?', checkpoint: 'State constraints, justify complexity, trace boundary cases, and test correctness.' },
+  'Lab Hardware': { rubricRef: 'GE-LAB-HW-01', hint: 'What measurement would distinguish a wiring fault from a component configured outside its rated range?', checkpoint: 'Identify component ratings, verify wiring and calibration, and record observations safely.' },
+  'Fieldwork Checkpoint': { rubricRef: 'GE-STEM-FIELD-01', hint: 'Which observation can you repeat or compare with a second sample to test your current interpretation?', checkpoint: 'Record location and conditions, separate evidence from interpretation, and cross-check observations.' },
+  'Mentor / TA Help': { rubricRef: 'GE-MENTOR-SUPPORT-01', hint: 'What is the smallest step that still fails, and what did you expect to happen at that step?', checkpoint: 'Describe the goal, share a reproducible blocker, and explain what has already been tested.' },
+};
+
+function readLocalDoubts() { try { const value = JSON.parse(localStorage.getItem(GE_DOUBTS_KEY) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
+function persistLocalDoubts(value) { try { localStorage.setItem(GE_DOUBTS_KEY, JSON.stringify(value)); } catch { /* in-memory state remains available for this session */ } }
+function mergeDoubts(current, incoming) {
+  const byId = new Map(current.map(item => [item.id, item]));
+  for (const item of incoming) {
+    const previous = byId.get(item.id);
+    if (!previous || Date.parse(item.updatedAt || item.createdAt) >= Date.parse(previous.updatedAt || previous.createdAt)) byId.set(item.id, item);
+  }
+  return [...byId.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
 
 export default function App() {
   const initialCode = new URLSearchParams(window.location.search).get('join');
@@ -52,7 +72,10 @@ export default function App() {
   const [membersOnline, setMembersOnline] = useState(0);
   const [health, setHealth]           = useState(false);
   const [enterpriseRole, setEnterpriseRole] = useState(() => { try { return localStorage.getItem('groundlink-ge-role') || 'Student'; } catch { return 'Student'; } });
-  const [governanceOpen, setGovernanceOpen] = useState(false);
+  const [rubricPreviewCategory, setRubricPreviewCategory] = useState('DSA & Coding');
+  const [rubricDoubt, setRubricDoubt] = useState('');
+  const [doubts, setDoubts] = useState(readLocalDoubts);
+  const [teacherDrafts, setTeacherDrafts] = useState({});
   const [enterpriseAudit, setEnterpriseAudit] = useState(() => { try { return JSON.parse(localStorage.getItem(GE_AUDIT_KEY) || '[]'); } catch { return []; } });
   const [enterpriseStatus, setEnterpriseStatus] = useState({ connector: 'Gemini Enterprise (Google Cloud) • Offline Grounded Mode', syncStatus: 'QUEUED_OFFLINE_GE_SYNC', queued: 0 });
   const [cohortSummary, setCohortSummary] = useState([]);
@@ -88,12 +111,36 @@ export default function App() {
           localStorage.setItem('groundlink-ge-sync-queue', JSON.stringify(remaining));
         }
       } catch { /* display local grounded mode */ }
+      try {
+        const outbox = (() => { try { return JSON.parse(localStorage.getItem(GE_DOUBT_OUTBOX_KEY) || '[]'); } catch { return []; } })();
+        const remaining = [];
+        const synced = [];
+        for (const action of outbox) {
+          try {
+            const headers = { 'X-Enterprise-Role': action.role, 'X-Enterprise-Actor': action.actor };
+            const path = action.type === 'submit' ? '/enterprise/doubts' : `/enterprise/doubts/${encodeURIComponent(action.doubt.id)}/${action.type === 'answer' ? 'answer' : 'resolve'}`;
+            const body = action.type === 'submit' ? action.doubt : action.type === 'answer' ? { teacherAnswer: action.teacherAnswer } : {};
+            const saved = await api(path, { method: 'POST', headers, body: JSON.stringify(body) });
+            synced.push(saved);
+          } catch { remaining.push(action); }
+        }
+        localStorage.setItem(GE_DOUBT_OUTBOX_KEY, JSON.stringify(remaining));
+        const remote = await api('/enterprise/doubts', { headers: { 'X-Enterprise-Role': enterpriseRole, 'X-Enterprise-Actor': currentUser } });
+        if (mounted) setDoubts(current => {
+          const merged = mergeDoubts(current, [...synced, ...remote]);
+          persistLocalDoubts(merged);
+          return merged;
+        });
+      } catch { /* local doubt queue is the offline source of truth */ }
       if (privileged) {
         try {
           const rows = await api('/enterprise/audit', { headers: { 'X-Enterprise-Role': enterpriseRole } });
           if (mounted) {
             const local = (() => { try { return JSON.parse(localStorage.getItem(GE_AUDIT_KEY) || '[]'); } catch { return []; } })();
-            const combined = [...rows, ...local].filter((row, index, all) => all.findIndex(other => other.hash ? other.hash === row.hash : other.timestamp === row.timestamp && other.action === row.action && other.actor === row.actor) === index).slice(0, 100);
+            const combined = [...rows, ...local].filter((row, index, all) => all.findIndex(other =>
+              (row.hash && other.hash && other.hash === row.hash) ||
+              (row.details?.doubtId && other.details?.doubtId === row.details.doubtId && other.action === row.action && other.actor === row.actor)
+            ) === index).slice(0, 100);
             setEnterpriseAudit(combined);
             try { localStorage.setItem(GE_AUDIT_KEY, JSON.stringify(combined)); } catch { /* audit API remains available when storage is full */ }
           }
@@ -128,7 +175,7 @@ export default function App() {
     refreshEnterprise();
     const timer = window.setInterval(refreshEnterprise, 5000);
     return () => { mounted = false; window.clearInterval(timer); window.removeEventListener('groundlink:enterprise-audit', onLocalAudit); };
-  }, [enterpriseRole]);
+  }, [enterpriseRole, currentUser]);
 
   const updateUserName = useCallback(nextName => {
     const cleaned = String(nextName || '').trim().slice(0, 32);
@@ -355,13 +402,66 @@ export default function App() {
     window.dispatchEvent(new CustomEvent('groundlink:enterprise-audit', { detail: { timestamp: new Date().toISOString(), actor: currentUser, role: enterpriseRole, action, rubricRef, syncStatus, details } }));
   }
 
+  function queueDoubtAction(action) {
+    try {
+      const queued = JSON.parse(localStorage.getItem(GE_DOUBT_OUTBOX_KEY) || '[]');
+      localStorage.setItem(GE_DOUBT_OUTBOX_KEY, JSON.stringify([...queued, action]));
+    } catch { /* Local doubt state remains saved even if the outbox is unavailable. */ }
+  }
+
+  async function submitDoubtToTeacher(event) {
+    event.preventDefault();
+    const text = rubricDoubt.trim();
+    if (!text || enterpriseRole !== 'Student') return;
+    const now = new Date().toISOString();
+    const id = `doubt-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}`;
+    const doubt = { id, studentName: currentUser, category: rubricPreviewCategory, doubtText: text, groundedHint: selectedRubric.hint, rubricRef: selectedRubric.rubricRef, rubricCheckpoint: selectedRubric.checkpoint, status: 'open', teacherAnswer: '', teacherName: '', createdAt: now, updatedAt: now, syncStatus: 'QUEUED_OFFLINE_GE_SYNC' };
+    setDoubts(current => { const next = mergeDoubts(current, [doubt]); persistLocalDoubts(next); return next; });
+    logLocalEnterpriseAudit('GE_RUBRIC_HINT_LOOKUP', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: id } });
+    logLocalEnterpriseAudit('DOUBT_SUBMITTED', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: id } });
+    setRubricDoubt('');
+    const action = { type: 'submit', doubt, actor: currentUser, role: 'Student' };
+    try {
+      const saved = await api('/enterprise/doubts', { method: 'POST', headers: { 'X-Enterprise-Role': 'Student', 'X-Enterprise-Actor': currentUser }, body: JSON.stringify(doubt) });
+      setDoubts(current => { const next = mergeDoubts(current, [saved]); persistLocalDoubts(next); return next; });
+    } catch { queueDoubtAction(action); }
+  }
+
+  async function answerAndResolveDoubt(doubt, answer) {
+    if (enterpriseRole === 'Student') return;
+    const teacherAnswer = String(answer || '').trim();
+    const updated = { ...doubt, teacherAnswer, teacherName: currentUser, status: 'resolved', updatedAt: new Date().toISOString(), syncStatus: 'QUEUED_OFFLINE_GE_SYNC' };
+    setDoubts(current => { const next = mergeDoubts(current, [updated]); persistLocalDoubts(next); return next; });
+    if (teacherAnswer) logLocalEnterpriseAudit('DOUBT_ANSWERED_BY_TEACHER', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: doubt.id, studentName: doubt.studentName } });
+    logLocalEnterpriseAudit('DOUBT_RESOLVED_BY_TEACHER', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: doubt.id, studentName: doubt.studentName } });
+    const action = teacherAnswer
+      ? { type: 'answer', doubt: updated, teacherAnswer, actor: currentUser, role: enterpriseRole }
+      : { type: 'resolve', doubt: updated, actor: currentUser, role: enterpriseRole };
+    try {
+      const endpoint = teacherAnswer ? 'answer' : 'resolve';
+      const saved = await api(`/enterprise/doubts/${encodeURIComponent(doubt.id)}/${endpoint}`, { method: 'POST', headers: { 'X-Enterprise-Role': enterpriseRole, 'X-Enterprise-Actor': currentUser }, body: JSON.stringify(teacherAnswer ? { teacherAnswer } : {}) });
+      setDoubts(current => { const next = mergeDoubts(current, [saved]); persistLocalDoubts(next); return next; });
+      setTeacherDrafts(current => ({ ...current, [doubt.id]: '' }));
+    } catch { queueDoubtAction(action); }
+  }
+
   const isMessaging       = active === 'messaging';
+  const isGePortal        = active === 'ge-portal';
   const isVoiceTab        = active === 'voice-messages';
   const isQrJoining       = active === 'qr-joining';
   const isEmergencySos    = active === 'emergency-sos';
   const isQrAttendance    = active === 'qr-attendance';
   const isAdminDashboard  = active === 'admin-dashboard';
-  const isKnownFeature    = isMessaging || isVoiceTab || isQrJoining || isEmergencySos || isQrAttendance || isAdminDashboard;
+  const isKnownFeature    = isMessaging || isGePortal || isVoiceTab || isQrJoining || isEmergencySos || isQrAttendance || isAdminDashboard;
+  const selectedRubric = GE_RUBRIC_PREVIEW[rubricPreviewCategory];
+  const doubtMetrics = useMemo(() => GE_CATEGORIES.map(tag => {
+    const matching = doubts.filter(item => item.category === tag);
+    return { tag, open: matching.filter(item => item.status !== 'resolved').length, resolved: matching.filter(item => item.status === 'resolved').length };
+  }), [doubts]);
+  const visibleDoubts = enterpriseRole === 'Student' ? doubts.filter(item => item.studentName === currentUser) : doubts;
+  const previewHint = rubricDoubt.trim()
+    ? `${selectedRubric.hint} Apply that question to: “${rubricDoubt.trim().slice(0, 160)}”`
+    : selectedRubric.hint;
 
   return (
     <div className="app-shell">
@@ -394,7 +494,6 @@ export default function App() {
                 <option>Student</option><option>TA / Lab Mentor</option><option>Faculty / Dean Admin</option>
               </select>
             </label>
-            <button type="button" className="network-pill" onClick={() => setGovernanceOpen(value => !value)} aria-expanded={governanceOpen}>GE Governance</button>
             <div className="network-pill">
               <span className={`status-pulse ${health ? '' : 'offline'}`} />
               {health ? 'LOCAL SERVER ONLINE' : 'SERVER UNAVAILABLE'}
@@ -404,20 +503,8 @@ export default function App() {
         </header>
 
         <div className="page-content">
-          {governanceOpen && <section style={{ marginBottom: 18, padding: 18, border: '1px solid #40513f', borderRadius: 10, background: '#111811', color: '#e3ebe4' }} aria-label="Gemini Enterprise governance and audit">
-            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
-              <div><div className="eyebrow">GEMINI ENTERPRISE GOVERNANCE</div><strong>{enterpriseStatus.connector}</strong></div>
-              <span className="network-pill">Offline Sync Queue · {enterpriseStatus.queued || 0} · {enterpriseStatus.syncStatus}</span>
-            </div>
-            <div style={{ marginTop: 16 }}><strong>Cohort Bottleneck Summary</strong>
-              {cohortSummary.length ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 8, marginTop: 8 }}>{cohortSummary.map(item => <div key={item.tag} style={{ padding: 10, border: '1px solid #344333', borderRadius: 6 }}>{item.tag}: {item.open} open · {item.resolved} resolved</div>)}</div> : <p style={{ color: '#aab5aa' }}>No locally cached cohort beacons yet.</p>}
-            </div>
-            <div style={{ marginTop: 16, overflowX: 'auto' }}><strong>Enterprise Audit Log</strong>
-              {enterpriseRole === 'Student' ? <p style={{ color: '#c6f08e' }}>Audit entries are restricted to TA / Lab Mentor and Faculty / Dean Admin roles.</p> : <table style={{ width: '100%', marginTop: 8, borderCollapse: 'collapse', fontSize: 11 }}><thead><tr>{['Timestamp', 'Actor', 'Role', 'Action', 'Rubric ID', 'GE Sync'].map(label => <th key={label} style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #40513f' }}>{label}</th>)}</tr></thead><tbody>{enterpriseAudit.map((row, index) => <tr key={row.hash || `${row.timestamp}-${index}`}><td style={{ padding: 8 }}>{new Date(row.timestamp).toLocaleString()}</td><td style={{ padding: 8 }}>{row.actor}</td><td style={{ padding: 8 }}>{row.role}</td><td style={{ padding: 8 }}>{row.action}</td><td style={{ padding: 8 }}>{row.rubricRef || '—'}</td><td style={{ padding: 8 }}>{row.syncStatus}</td></tr>)}</tbody></table>}
-            </div>
-          </section>}
           {/* ── Hero (always visible) ────────────────────────── */}
-          <section className="hero">
+          {!isMessaging && !isGePortal && <section className="hero">
             <div>
               <div className="eyebrow">
                 <span className="eyebrow-line" /> OFFLINE COLLABORATIVE CLASSROOM & FIELDWORK HUB
@@ -437,7 +524,52 @@ export default function App() {
               <div className="orbit-label label-a">LOCAL<br />WI-FI</div>
               <div className="orbit-label label-b">TEAM<br />LINKED</div>
             </div>
-          </section>
+          </section>}
+
+          {isGePortal && <section aria-label="Gemini Enterprise governance and live rubric preview" style={{ margin: '0 0 22px', padding: 18, border: '1px solid #40513f', borderRadius: 12, background: 'linear-gradient(135deg,#111811,#172218)', color: '#e3ebe4', boxShadow: '0 12px 30px #0002' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 14 }}>
+              <div><div className="eyebrow">GEMINI ENTERPRISE · CLASSROOM &amp; FIELDWORK GOVERNANCE</div><h2 style={{ margin: '5px 0 0', fontSize: 20 }}>{enterpriseRole === 'Faculty / Dean Admin' ? 'Dean / Faculty Executive Oversight' : enterpriseRole === 'TA / Lab Mentor' ? 'Teacher / TA Doubt Queue' : 'Student Doubt Submission &amp; Grounding'}</h2></div>
+              <div style={{ display: 'grid', gap: 5, justifyItems: 'end' }}><span style={{ padding: '7px 10px', border: '1px solid #638451', borderRadius: 20, background: '#1b2d1d', color: '#c9f58d', fontSize: 10, fontWeight: 800 }}>Gemini Enterprise (Google Cloud) • Offline Grounded Mode</span><small style={{ color: '#aab8a9' }}>{enterpriseStatus.enterpriseMode || 'Offline-First GE Local Grounding'} · {enterpriseStatus.syncStatus} · {enterpriseStatus.queued || 0} queued</small></div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,340px),1fr))', gap: 12 }}>
+              {enterpriseRole === 'Faculty / Dean Admin' && <div style={{ padding: 14, border: '1px solid #344333', borderRadius: 9, background: '#0c120d' }}>
+                <strong>Education Cohort Bottleneck Metrics</strong>
+                <div style={{ marginTop: 14 }}>
+                  <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>{doubtMetrics.map(item => <div key={item.tag} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, padding: '7px 9px', border: '1px solid #29362a', borderRadius: 5, color: '#c4d0c3', fontSize: 10 }}><span>{item.tag}</span><span>{item.open} open · {item.resolved} resolved</span></div>)}</div>
+                </div>
+              </div>}
+
+              {enterpriseRole === 'Student' && <div style={{ display: 'grid', alignContent: 'start', gap: 9, padding: 14, border: '1px solid #344333', borderRadius: 9, background: '#0c120d' }}>
+                <div><strong>Test GE Rubric Grounding</strong><p style={{ margin: '4px 0 0', color: '#9fac9f', fontSize: 10 }}>Preview local, rubric-grounded Socratic guidance without a network call.</p></div>
+                <label style={{ display: 'grid', gap: 5, color: '#aeb9ae', fontSize: 9 }}>Rubric category
+                  <select value={rubricPreviewCategory} onChange={event => setRubricPreviewCategory(event.target.value)} style={{ minHeight: 36, padding: '0 9px', border: '1px solid #394638', borderRadius: 5, background: '#111811', color: '#e3ebe4' }}>{Object.keys(GE_RUBRIC_PREVIEW).map(topic => <option key={topic}>{topic}</option>)}</select>
+                </label>
+                <label style={{ display: 'grid', gap: 5, color: '#aeb9ae', fontSize: 9 }}>Student doubt
+                  <input value={rubricDoubt} onChange={event => setRubricDoubt(event.target.value)} placeholder="Type a doubt to ground the preview…" style={{ minHeight: 36, padding: '0 9px', border: '1px solid #394638', borderRadius: 5, background: '#111811', color: '#e3ebe4' }} />
+                </label>
+                <div aria-live="polite" style={{ padding: 10, borderLeft: '3px solid #8bbf55', borderRadius: 4, background: '#172218' }}><strong style={{ color: '#c9f58d', fontSize: 10 }}>Socratic hint · {selectedRubric.rubricRef}</strong><p style={{ margin: '5px 0 0', color: '#e0e8df', fontSize: 10, lineHeight: 1.5 }}>{previewHint}</p><small style={{ display: 'block', marginTop: 6, color: '#9fac9f', fontSize: 9 }}>Rubric checkpoint: {selectedRubric.checkpoint}</small></div>
+                {enterpriseRole === 'Student' && <button type="button" onClick={submitDoubtToTeacher} disabled={!rubricDoubt.trim()} style={{ minHeight: 38, border: '1px solid #779a53', borderRadius: 6, background: rubricDoubt.trim() ? '#26371f' : '#172018', color: rubricDoubt.trim() ? '#d6f5b1' : '#879487', fontWeight: 800, cursor: rubricDoubt.trim() ? 'pointer' : 'not-allowed' }}>Submit Doubt to Teacher</button>}
+                {enterpriseRole !== 'Student' && <small style={{ color: '#9fac9f' }}>Teacher tools are available in the Doubt Queue below.</small>}
+              </div>}
+            </div>
+
+            {enterpriseRole !== 'Student' && <div style={{ marginTop: 13, padding: 13, border: '1px solid #344333', borderRadius: 9, background: '#0c120d', overflowX: 'auto' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}><strong>Recent Enterprise Audit Trail</strong>{enterpriseRole === 'Student' && <span style={{ color: '#c6f08e', fontSize: 9 }}>Privileged view · switch to TA / Lab Mentor or Faculty / Dean Admin</span>}</div>
+              {enterpriseRole === 'Student' ? <p style={{ margin: '8px 0 0', color: '#93a092', fontSize: 10 }}>Audit rows are protected by the active governance role.</p> : enterpriseAudit.length ? <table style={{ width: '100%', marginTop: 8, borderCollapse: 'collapse', fontSize: 10, textAlign: 'left' }}><thead><tr>{['Timestamp', 'Actor', 'Role', 'Action', 'Rubric ID', 'GE Sync'].map(label => <th key={label} style={{ padding: '7px 8px', borderBottom: '1px solid #40513f', color: '#9fac9f' }}>{label}</th>)}</tr></thead><tbody>{enterpriseAudit.slice(0, 5).map((row, index) => <tr key={row.hash || `${row.timestamp}-${index}`}><td style={{ padding: '7px 8px' }}>{new Date(row.timestamp).toLocaleString()}</td><td style={{ padding: '7px 8px' }}>{row.actor}</td><td style={{ padding: '7px 8px' }}>{row.role}</td><td style={{ padding: '7px 8px' }}>{row.action}</td><td style={{ padding: '7px 8px' }}>{row.rubricRef || '—'}</td><td style={{ padding: '7px 8px' }}>{row.syncStatus}</td></tr>)}</tbody></table> : <p style={{ margin: '8px 0 0', color: '#93a092', fontSize: 10 }}>Audit entries will appear here as beacons and rubric checks occur.</p>}
+            </div>}
+          </section>}
+
+          {isGePortal && <section aria-label="Teacher and faculty doubt queue" style={{ margin: '0 0 22px', padding: 18, border: '1px solid #344333', borderRadius: 12, background: '#101710', color: '#e3ebe4' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 10, alignItems: 'center' }}><div><div className="eyebrow">{enterpriseRole === 'Faculty / Dean Admin' ? 'FACULTY OVERSIGHT' : enterpriseRole === 'TA / Lab Mentor' ? 'TEACHER WORKSPACE' : 'STUDENT DOUBT TRACKER'}</div><h2 style={{ margin: '4px 0 0', fontSize: 18 }}>{enterpriseRole === 'Student' ? 'My Submitted Doubts' : 'Teacher / TA Doubt Queue'}</h2></div><span className="network-pill">{visibleDoubts.filter(item => item.status !== 'resolved').length} open · {visibleDoubts.filter(item => item.status === 'resolved').length} resolved</span></div>
+            {visibleDoubts.length === 0 ? <p style={{ color: '#9fac9f', fontSize: 11 }}>No doubts submitted yet. Students can submit a doubt from the GE Rubric Grounding preview above.</p> : <div style={{ display: 'grid', gap: 9, marginTop: 12 }}>{visibleDoubts.map(doubt => <article key={doubt.id} style={{ padding: 13, border: '1px solid #354333', borderRadius: 8, background: '#0b110c' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8 }}><strong>{doubt.category} · {doubt.studentName}</strong><span style={{ color: doubt.status === 'resolved' ? '#9be279' : '#ffd27b', fontSize: 10, fontWeight: 800 }}>{doubt.status.toUpperCase()}</span></div>
+              <p style={{ margin: '8px 0', color: '#dce5dc', fontSize: 11, lineHeight: 1.5 }}>{doubt.doubtText}</p>
+              <div style={{ padding: 9, borderLeft: '2px solid #779a53', background: '#152017', color: '#cbd9c8', fontSize: 10 }}><strong>GE hint · {doubt.rubricRef}</strong><p style={{ margin: '4px 0' }}>{doubt.groundedHint}</p><small>Checkpoint: {doubt.rubricCheckpoint || GE_RUBRIC_PREVIEW[doubt.category]?.checkpoint}</small></div>
+              {doubt.teacherAnswer ? <div style={{ marginTop: 9, padding: 9, border: '1px solid #354333', borderRadius: 5, color: '#d6f5b1', fontSize: 10 }}><strong>Teacher Answer · {doubt.teacherName}</strong><p style={{ margin: '4px 0 0', color: '#e3ebe4' }}>{doubt.teacherAnswer}</p></div> : null}
+              {enterpriseRole !== 'Student' && doubt.status !== 'resolved' && <div style={{ display: 'grid', gap: 7, marginTop: 9 }}><textarea value={teacherDrafts[doubt.id] || ''} onChange={event => setTeacherDrafts(current => ({ ...current, [doubt.id]: event.target.value }))} rows={2} placeholder="Write a teacher response…" style={{ resize: 'vertical', padding: 9, border: '1px solid #394638', borderRadius: 5, background: '#111811', color: '#e3ebe4', font: 'inherit', fontSize: 10 }} /><div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}><button type="button" disabled={!(teacherDrafts[doubt.id] || '').trim()} onClick={() => answerAndResolveDoubt(doubt, teacherDrafts[doubt.id])} style={{ minHeight: 34, padding: '0 11px', border: '1px solid #779a53', borderRadius: 5, background: '#26371f', color: '#d6f5b1', fontWeight: 800, cursor: 'pointer' }}>Post Answer &amp; Resolve</button><button type="button" onClick={() => answerAndResolveDoubt(doubt, '')} style={{ minHeight: 34, padding: '0 11px', border: '1px solid #586750', borderRadius: 5, background: '#182118', color: '#cbd9c8', fontWeight: 700, cursor: 'pointer' }}>Resolve Directly</button></div></div>}
+            </article>)}</div>}
+          </section>}
 
           {/* ── Admin Dashboard tab ──────────────────────────── */}
           {isAdminDashboard && (
@@ -463,10 +595,10 @@ export default function App() {
           )}
 
           {/* ── Group workspace panels ───────────────────────── */}
-          {!isAdminDashboard && !isQrAttendance && (
+          {!isAdminDashboard && !isQrAttendance && !isGePortal && (
             group ? (
               <>
-                <div className="section-head">
+                {!isMessaging && <div className="section-head">
                   <div>
                     <div className="eyebrow">YOUR ACTIVE SPACE</div>
                     <h2>{isEmergencySos ? 'Live Doubt & Fieldwork Beacons' : isVoiceTab ? 'Offline Doubt Discussion & Viva Notes' : 'Study Pod / Lab Cohort'}</h2>
@@ -474,7 +606,8 @@ export default function App() {
                   <div className="member-count">
                     <span className="status-pulse" />{membersOnline} online
                   </div>
-                </div>
+                </div>}
+                {isMessaging && <><div className="section-head"><div><div className="eyebrow">LOCAL PEER LEARNING</div><h2>Study Pod Chat</h2></div><div className="member-count"><span className="status-pulse" />{membersOnline} online</div></div><GroupActions onJoined={setActiveGroup} /></>}
 
                 {joinError && <div className="chat-error">{joinError}</div>}
 
@@ -522,6 +655,13 @@ export default function App() {
                   </div>
                 )}
               </>
+            ) : isMessaging ? (
+              <section aria-label="Study Pod Chat setup" style={{ maxWidth: 760, margin: '0 auto', padding: 24, border: '1px solid #d8e0d8', borderRadius: 14, background: '#fff' }}>
+                <div className="eyebrow">LOCAL PEER LEARNING</div>
+                <h2 style={{ margin: '8px 0', color: '#263a2d' }}>Study Pod Chat</h2>
+                <p style={{ color: '#718073' }}>Create a study pod or join with your cohort code. Invites and live messaging work on your local network.</p>
+                <GroupActions onJoined={setActiveGroup} />
+              </section>
             ) : (
               <>
                 <div className="section-head">

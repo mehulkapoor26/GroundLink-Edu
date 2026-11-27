@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 export const GE_SOURCE = 'Google Cloud Gemini Enterprise — Local Offline Grounding Store';
 export const ENTERPRISE_MODE = 'Offline-First GE Local Grounding';
 const auditFile = resolve('backend/src/data/ge-audit.json');
+const doubtsFile = resolve('backend/src/data/ge-doubts.json');
 const rubricStore = {
   'DSA & Coding': { rubricRef: 'GE-DSA-CORE-01', checkpoints: ['State the input constraints and expected complexity.', 'Trace boundary cases before implementing.', 'Test correctness with a small hand-worked example.'], hint: 'Which input constraint rules out a simple approach, and what invariant would your chosen data structure preserve?' },
   'Lab Hardware': { rubricRef: 'GE-LAB-HW-01', checkpoints: ['Identify the component and its rated operating range.', 'Check wiring, polarity, and instrument calibration.', 'Record observations and follow lab safety procedure.'], hint: 'What measurement would distinguish a wiring fault from a component configured outside its rated range?' },
@@ -15,6 +16,9 @@ const rubricStore = {
 let auditCache = [];
 let auditLoaded = false;
 let auditTail = Promise.resolve();
+let doubtTail = Promise.resolve();
+let doubtsCache = [];
+let doubtsLoaded = false;
 let syncQueue = [];
 const roles = new Set(['Student', 'TA / Lab Mentor', 'Faculty / Dean Admin']);
 
@@ -73,6 +77,70 @@ export async function flushGeSync() {
 }
 
 export async function getEnterpriseAudit() { return [...await loadAudit()].reverse(); }
+
+async function loadDoubts() {
+  if (doubtsLoaded) return doubtsCache;
+  try { doubtsCache = JSON.parse(await readFile(doubtsFile, 'utf8')); } catch { doubtsCache = []; }
+  doubtsLoaded = true;
+  return doubtsCache;
+}
+
+async function saveDoubts() {
+  try { await mkdir(dirname(doubtsFile), { recursive: true }); await writeFile(doubtsFile, JSON.stringify(doubtsCache, null, 2)); } catch { /* memory and client localStorage fallback */ }
+}
+
+export async function listEnterpriseDoubts() { await loadDoubts(); return [...doubtsCache].sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
+
+export async function submitEnterpriseDoubt(input = {}) {
+  const category = String(input.category || '').trim();
+  if (!rubricStore[category]) return { error: 'Choose a valid rubric category' };
+  const id = String(input.id || `doubt-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`).slice(0, 100);
+  const operation = doubtTail.then(async () => {
+    await loadDoubts();
+    const existing = doubtsCache.find(item => item.id === id);
+    if (existing) return existing;
+    const grounding = getRubricGrounding(category);
+    const now = new Date().toISOString();
+    const doubt = {
+      id, studentName: String(input.studentName || input.actor || 'Student').trim().slice(0, 80) || 'Student',
+      category, doubtText: String(input.doubtText || '').trim().slice(0, 1000), ...grounding,
+      status: 'open', teacherAnswer: '', teacherName: '', createdAt: now, updatedAt: now,
+      syncStatus: 'QUEUED_OFFLINE_GE_SYNC',
+    };
+    if (!doubt.doubtText) return { error: 'Enter your doubt before submitting' };
+    doubtsCache = [doubt, ...doubtsCache];
+    await saveDoubts();
+    await recordEnterpriseAudit({ actor: doubt.studentName, role: 'Student', action: 'GE_RUBRIC_HINT_LOOKUP', rubricRef: doubt.rubricRef, details: { category, doubtId: id } });
+    await recordEnterpriseAudit({ actor: doubt.studentName, role: 'Student', action: 'DOUBT_SUBMITTED', rubricRef: doubt.rubricRef, details: { category, doubtId: id } });
+    return doubt;
+  });
+  doubtTail = operation.catch(() => {});
+  return operation;
+}
+
+export async function answerEnterpriseDoubt({ id, teacherAnswer = '', actor = 'Teacher', role = 'TA / Lab Mentor', resolve = true } = {}) {
+  const normalizedRole = normalizeEnterpriseRole(role);
+  if (normalizedRole === 'Student') return { error: 'Teacher or Faculty role required' };
+  const operation = doubtTail.then(async () => {
+    await loadDoubts();
+    const doubt = doubtsCache.find(item => item.id === id);
+    if (!doubt) return { error: 'Doubt not found' };
+    const answer = String(teacherAnswer || '').trim().slice(0, 2000);
+    const teacher = String(actor || 'Teacher').trim().slice(0, 80) || 'Teacher';
+    if (!answer && !resolve) return { error: 'Enter an answer or resolve directly' };
+    doubt.teacherAnswer = answer || doubt.teacherAnswer || '';
+    doubt.teacherName = teacher;
+    doubt.status = resolve ? 'resolved' : 'answered';
+    doubt.updatedAt = new Date().toISOString();
+    doubt.syncStatus = 'QUEUED_OFFLINE_GE_SYNC';
+    await saveDoubts();
+    if (answer) await recordEnterpriseAudit({ actor: teacher, role: normalizedRole, action: 'DOUBT_ANSWERED_BY_TEACHER', rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: id, studentName: doubt.studentName } });
+    if (resolve) await recordEnterpriseAudit({ actor: teacher, role: normalizedRole, action: 'DOUBT_RESOLVED_BY_TEACHER', rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: id, studentName: doubt.studentName } });
+    return { ...doubt };
+  });
+  doubtTail = operation.catch(() => {});
+  return operation;
+}
 export async function getEnterpriseStatus() {
   await loadAudit();
   return { enterpriseMode: process.env.GE_CLOUD_ENDPOINT ? 'Google Cloud GE Sync Ready' : ENTERPRISE_MODE, connector: 'Gemini Enterprise (Google Cloud) • Offline Grounded Mode', syncStatus: syncQueue.length ? 'QUEUED_OFFLINE_GE_SYNC' : (process.env.GE_CLOUD_ENDPOINT ? 'SYNC_READY' : 'LOCAL_GROUNDED'), queued: syncQueue.length, rubricCount: Object.keys(rubricStore).length };

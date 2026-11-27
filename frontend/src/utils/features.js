@@ -1,5 +1,6 @@
 export const features = [
   { id: 'messaging', label: 'Study Pod Chat', icon: '↗', description: 'Live peer learning conversations', state: 'active' },
+  { id: 'ge-portal', label: 'GE Doubt & Governance', icon: '▤', description: 'Student doubts, teacher responses, and enterprise oversight', state: 'active' },
   { id: 'qr-joining', label: 'Join a Cohort', icon: '▦', description: 'Invite classmates locally', state: 'active' },
   { id: 'qr-attendance', label: 'Lab Check-In', icon: '◉', description: 'Scan and record lab attendance', state: 'planned' },
   { id: 'voice-messages', label: 'Voice Notes', icon: '🎙', description: 'Offline voice messages for study groups', state: 'active' },
