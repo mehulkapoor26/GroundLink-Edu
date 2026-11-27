@@ -1,0 +1,18 @@
+node_modules/
+backend/dist/
+backend/src/data/*.json
+!.gitkeep
+.env
+.DS_Store
+*.log
+coverage/
+
+backend/src/data/voice/*.webm
+
+# Build artifacts and dependencies
+.dist/
+dist/
+frontend/dist/
+node_modules/
+frontend/node_modules/
+backend/node_modules/
