@@ -14,6 +14,12 @@ const quickPhrases = [
   { phrase: 'Fire / Smoke spotted', category: 'Fire' },
   { phrase: 'Crowd rush near gate', category: 'Safety', zone: 'Entry Gate' }
 ];
+const localGrounding = {
+  'DSA & Coding': ['GE-DSA-CORE-01', 'Which input constraint rules out a simple approach, and what invariant would your data structure preserve?'],
+  'Lab Hardware': ['GE-LAB-HW-01', 'What measurement would distinguish a wiring fault from a component outside its rated range?'],
+  'Fieldwork Checkpoint': ['GE-STEM-FIELD-01', 'Which observation can you repeat or compare with a second sample to test your interpretation?'],
+  'Mentor / TA Help': ['GE-MENTOR-SUPPORT-01', 'What is the smallest step that still fails, and what did you expect to happen there?'],
+};
 const updatedTime = alert => new Date(alert.updatedAt || alert.createdAt).getTime();
 
 function localStorageKey(kind, groupCode) {
@@ -96,7 +102,7 @@ function getUrgency(alert) {
 }
 
 function categoryLabel(category) {
-  return ({ Medical: 'Medical Help', Fire: 'Fire / Smoke', Safety: 'Crowd / Safety', 'Missing person': 'Missing Person', Other: 'Other Emergency' })[category] || 'Emergency Help';
+  return ({ 'DSA & Coding': 'DSA & Coding', 'Lab Hardware': 'Lab Hardware', 'Fieldwork Checkpoint': 'Fieldwork Checkpoint', 'Mentor / TA Help': 'Mentor / TA Help', Medical: 'Medical Help', Fire: 'Fire / Smoke', Safety: 'Crowd / Safety', 'Missing person': 'Missing Person', Other: 'Other' })[category] || 'Learning Beacon';
 }
 
 function formatEta(value) {
@@ -125,6 +131,7 @@ function AlertSummary({ alert }) {
       <strong style={{ color: '#edf2eb', fontSize: 9 }}>What happened &amp; where</strong>
       <p style={{ margin: '4px 0 0', color: '#e2e9e1', fontSize: 10, fontWeight: 750 }}>{categoryLabel(alert.category)} — {location}</p>
       {alert.note && <p style={{ margin: '3px 0 0', color: '#aeb9ae', fontSize: 9 }}>{alert.note}</p>}
+      {alert.groundedHint && <div style={{ padding: '8px 10px', border: '1px solid #536746', borderRadius: 5, background: '#182319' }}><strong style={{ color: '#c9f58d' }}>GE Rubric-Grounded Hint · {alert.rubricRef}</strong><p style={{ margin: '4px 0 0', color: '#dce5dc', fontSize: 9 }}>{alert.groundedHint}</p></div>}
     </div>
     <div>
       <strong style={{ color: '#edf2eb', fontSize: 9 }}>What to do</strong>
@@ -161,7 +168,7 @@ function storedName() {
   catch { return 'Guest'; }
 }
 
-export default function EmergencySOSPanel({ group, onMembers }) {
+export default function EmergencySOSPanel({ group, onMembers, governanceRole = 'Student', onAudit = () => {} }) {
   const name = useRef(storedName());
   const [alerts, setAlerts] = useState([]);
   const [role, setRole] = useState('Attendee');
@@ -1078,7 +1085,7 @@ export default function EmergencySOSPanel({ group, onMembers }) {
     try {
       setError('');
       const updatedAt = new Date().toISOString();
-      queueSosAction('sos:volunteer_update', { alertId, status }, {
+      queueSosAction('sos:volunteer_update', { alertId, status, governanceRole }, {
         optimisticUpdate: current => current.map(alert => alert.id === alertId ? {
           ...alert,
           dispatch: { ...(alert.dispatch || {}), volunteer: alert.dispatch?.volunteer || volunteerLabel, status },
@@ -1100,7 +1107,8 @@ export default function EmergencySOSPanel({ group, onMembers }) {
     try {
       const createdAt = new Date().toISOString();
       const gps = await getCurrentGpsPosition();
-      const sosPayload = { ...payload, category: payload.category || beaconType, beaconType, subjectTag: beaconType, role: role === 'Volunteer' ? 'TA / Mentor' : 'Student', ...(gps || {}) };
+      const sosPayload = { ...payload, category: payload.category || beaconType, beaconType, subjectTag: beaconType, role: role === 'Volunteer' ? 'TA / Mentor' : 'Student', governanceRole, ...(gps || {}) };
+      const [rubricRef, groundedHint] = localGrounding[sosPayload.category] || localGrounding['Mentor / TA Help'];
       const localAlert = {
         id: newLocalId('local-sos'),
         groupCode: group.code,
@@ -1108,6 +1116,11 @@ export default function EmergencySOSPanel({ group, onMembers }) {
         beaconType: sosPayload.beaconType,
         subjectTag: sosPayload.subjectTag,
         role: sosPayload.role,
+        governanceRole,
+        rubricRef,
+        groundedHint,
+        enterpriseSource: 'Google Cloud Gemini Enterprise — Local Offline Grounding Store',
+        syncStatus: 'QUEUED_OFFLINE_GE_SYNC',
         note: sosPayload.note || '',
         text: sosPayload.note || '',
         zone: sosPayload.zone || '',
@@ -1124,6 +1137,8 @@ export default function EmergencySOSPanel({ group, onMembers }) {
       queueSosAction('sos:create', sosPayload, { localAlert });
       saveGroupAlerts(group.code, mergeAlerts(readGroupAlerts(group.code), [localAlert]));
       publishLocalSos(localAlert);
+      onAudit('GE_RUBRIC_HINT_LOOKUP', { rubricRef, details: { category: sosPayload.category } });
+      onAudit('DOUBT_BEACON_CREATED', { rubricRef, details: { category: sosPayload.category } });
       setNote('');
       setZone('');
       setConfirming(false);

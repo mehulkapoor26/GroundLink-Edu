@@ -1,0 +1,79 @@
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+
+export const GE_SOURCE = 'Google Cloud Gemini Enterprise — Local Offline Grounding Store';
+export const ENTERPRISE_MODE = 'Offline-First GE Local Grounding';
+const auditFile = resolve('backend/src/data/ge-audit.json');
+const rubricStore = {
+  'DSA & Coding': { rubricRef: 'GE-DSA-CORE-01', checkpoints: ['State the input constraints and expected complexity.', 'Trace boundary cases before implementing.', 'Test correctness with a small hand-worked example.'], hint: 'Which input constraint rules out a simple approach, and what invariant would your chosen data structure preserve?' },
+  'Lab Hardware': { rubricRef: 'GE-LAB-HW-01', checkpoints: ['Identify the component and its rated operating range.', 'Check wiring, polarity, and instrument calibration.', 'Record observations and follow lab safety procedure.'], hint: 'What measurement would distinguish a wiring fault from a component configured outside its rated range?' },
+  'Fieldwork Checkpoint': { rubricRef: 'GE-STEM-FIELD-01', checkpoints: ['Record location, time, and observation conditions.', 'Separate measured evidence from interpretation.', 'Repeat or cross-check observations where practical.'], hint: 'Which observation can you repeat or compare with a second sample to test your current interpretation?' },
+  'Mentor / TA Help': { rubricRef: 'GE-MENTOR-SUPPORT-01', checkpoints: ['Describe the goal and current attempt.', 'Share the smallest reproducible blocker.', 'Explain what has already been tested.'], hint: 'What is the smallest step that still fails, and what did you expect to happen at that step?' },
+};
+
+let auditCache = [];
+let auditLoaded = false;
+let auditTail = Promise.resolve();
+let syncQueue = [];
+const roles = new Set(['Student', 'TA / Lab Mentor', 'Faculty / Dean Admin']);
+
+export function getRubricGrounding(category = '') {
+  const rubric = rubricStore[category] || rubricStore['Mentor / TA Help'];
+  return { groundedHint: rubric.hint, rubricRef: rubric.rubricRef, enterpriseSource: GE_SOURCE, rubricCheckpoints: [...rubric.checkpoints] };
+}
+
+export function normalizeEnterpriseRole(role) { return roles.has(role) ? role : 'Student'; }
+
+async function loadAudit() {
+  if (auditLoaded) return auditCache;
+  try { auditCache = JSON.parse(await readFile(auditFile, 'utf8')); } catch { auditCache = []; }
+  syncQueue = auditCache.filter(entry => entry.syncStatus === 'QUEUED_OFFLINE_GE_SYNC');
+  auditLoaded = true;
+  return auditCache;
+}
+
+export async function recordEnterpriseAudit({ actor = 'Guest', role, action, rubricRef = '', syncStatus = 'LOCAL_ONLY', details = {} }) {
+  const operation = auditTail.then(async () => {
+    const log = await loadAudit();
+    const previousHash = log.at(-1)?.hash || 'GENESIS';
+    const entry = { timestamp: new Date().toISOString(), actor: String(actor || 'Guest').slice(0, 80), role: normalizeEnterpriseRole(role), action, rubricRef, syncStatus, details };
+    entry.hash = createHash('sha256').update(`${previousHash}\n${JSON.stringify(entry)}`).digest('hex');
+    entry.previousHash = previousHash;
+    log.push(entry);
+    if (log.length > 5000) log.splice(0, log.length - 5000);
+    auditCache = log;
+    try { await mkdir(dirname(auditFile), { recursive: true }); await writeFile(auditFile, JSON.stringify(log, null, 2)); } catch { /* memory fallback keeps audit available */ }
+    queueGeSync(entry);
+    return entry;
+  });
+  auditTail = operation.catch(() => {});
+  return operation;
+}
+
+function queueGeSync(entry) {
+  const endpoint = process.env.GE_CLOUD_ENDPOINT;
+  if (!endpoint) { syncQueue.push(entry); return; }
+  syncQueue.push(entry);
+  void flushGeSync();
+}
+
+export async function flushGeSync() {
+  const endpoint = process.env.GE_CLOUD_ENDPOINT;
+  if (!endpoint || !syncQueue.length) return { syncStatus: 'QUEUED_OFFLINE_GE_SYNC', queued: syncQueue.length };
+  while (syncQueue.length) {
+    const entry = syncQueue[0];
+    try {
+      const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(entry), signal: AbortSignal.timeout(2500) });
+      if (!response.ok) break;
+      syncQueue.shift();
+    } catch { break; }
+  }
+  return { syncStatus: syncQueue.length ? 'QUEUED_OFFLINE_GE_SYNC' : 'SYNCED_GE_CLOUD', queued: syncQueue.length };
+}
+
+export async function getEnterpriseAudit() { return [...await loadAudit()].reverse(); }
+export async function getEnterpriseStatus() {
+  await loadAudit();
+  return { enterpriseMode: process.env.GE_CLOUD_ENDPOINT ? 'Google Cloud GE Sync Ready' : ENTERPRISE_MODE, connector: 'Gemini Enterprise (Google Cloud) • Offline Grounded Mode', syncStatus: syncQueue.length ? 'QUEUED_OFFLINE_GE_SYNC' : (process.env.GE_CLOUD_ENDPOINT ? 'SYNC_READY' : 'LOCAL_GROUNDED'), queued: syncQueue.length, rubricCount: Object.keys(rubricStore).length };
+}

@@ -5,16 +5,19 @@ import attendance from './attendance.js';
 import emergencySos from './emergency-sos.js';
 import voice from './voice.js';
 import gnani from './gnani.js';
+import enterprise from './enterprise.js';
+import { getEnterpriseStatus } from '../services/ge-enterprise.js';
 import { getStore } from '../services/storage.js';
 
 const router = Router();
-router.get('/health', (_req, res) => res.json({ status: 'ok', service: 'groundlink-api', time: new Date().toISOString() }));
+router.get('/health', async (_req, res) => res.json({ status: 'ok', service: 'groundlink-api', time: new Date().toISOString(), ...(await getEnterpriseStatus()) }));
 router.use('/groups', groups);
 router.use('/attendance', attendance);
 router.use('/admin', adminRoutes);
 router.use('/emergency-sos', emergencySos);
 router.use('/voice', voice);
 router.use('/gnani', gnani);
+router.use('/enterprise', enterprise);
 router.get('/groups/:code/messages', async (req, res, next) => {
   try {
     const store = await getStore();

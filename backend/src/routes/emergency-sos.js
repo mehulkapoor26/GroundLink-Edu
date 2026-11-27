@@ -31,7 +31,7 @@ for (const action of ['acknowledge', 'resolve']) {
   router.post('/:code/:alertId/' + action, async (req, res, next) => {
     try {
       const code = req.params.code.toUpperCase();
-      const result = await updateSosAlert({ groupCode: code, alertId: req.params.alertId, action, actor: req.body?.actor || req.body?.name });
+      const result = await updateSosAlert({ groupCode: code, alertId: req.params.alertId, action, actor: req.body?.actor || req.body?.name, role: req.get('x-enterprise-role') || 'TA / Lab Mentor' });
       if (result.error) return res.status(result.error === 'Group not found' || result.error === 'SOS alert not found' ? 404 : 409).json({ error: result.error });
       broadcast(req, code, 'sos:updated', result.alert);
       res.json(result.alert);

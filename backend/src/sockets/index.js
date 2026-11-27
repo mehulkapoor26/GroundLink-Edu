@@ -92,12 +92,12 @@ export function configureSockets(io) {
         acknowledge({ ok: true, alert: result.alert });
       } catch { acknowledge({ ok: false, error: 'Volunteer dispatch could not be saved' }); }
     });
-    socket.on('sos:volunteer_update', async ({ alertId, status } = {}, acknowledge = () => {}) => {
+    socket.on('sos:volunteer_update', async ({ alertId, status, governanceRole } = {}, acknowledge = () => {}) => {
       const groupCode = socket.data.groupCode;
       const member = presence.get(groupCode)?.get(socket.id);
       if (!groupCode || !member) return acknowledge({ ok: false, error: 'Join a group before updating a dispatch' });
       try {
-        const result = await updateSosVolunteerStatus({ groupCode, alertId, status, actor: member.name, actorId: member.id });
+        const result = await updateSosVolunteerStatus({ groupCode, alertId, status, actor: member.name, actorId: member.id, role: governanceRole });
         if (result.error) return acknowledge({ ok: false, error: result.error });
         io.to(room(groupCode)).emit('sos:volunteer_update', result.alert);
         acknowledge({ ok: true, alert: result.alert });

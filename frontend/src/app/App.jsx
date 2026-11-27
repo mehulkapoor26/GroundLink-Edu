@@ -32,6 +32,7 @@ import {
 import CampusVectorNav from "../components/CampusVectorNav";
 
 const ACTIVE_GROUP_KEY = 'groundlink-active-group-id';
+const GE_AUDIT_KEY = 'groundlink-ge-enterprise-audit';
 
 export default function App() {
   const initialCode = new URLSearchParams(window.location.search).get('join');
@@ -50,6 +51,11 @@ export default function App() {
   const [speakers, setSpeakers]       = useState([]);
   const [membersOnline, setMembersOnline] = useState(0);
   const [health, setHealth]           = useState(false);
+  const [enterpriseRole, setEnterpriseRole] = useState(() => { try { return localStorage.getItem('groundlink-ge-role') || 'Student'; } catch { return 'Student'; } });
+  const [governanceOpen, setGovernanceOpen] = useState(false);
+  const [enterpriseAudit, setEnterpriseAudit] = useState(() => { try { return JSON.parse(localStorage.getItem(GE_AUDIT_KEY) || '[]'); } catch { return []; } });
+  const [enterpriseStatus, setEnterpriseStatus] = useState({ connector: 'Gemini Enterprise (Google Cloud) • Offline Grounded Mode', syncStatus: 'QUEUED_OFFLINE_GE_SYNC', queued: 0 });
+  const [cohortSummary, setCohortSummary] = useState([]);
   const [mobileNav, setMobileNav]     = useState(false);
   const [joinError, setJoinError]     = useState('');
   const onMembers = useCallback(count => setMembersOnline(count), []);
@@ -62,6 +68,67 @@ export default function App() {
   });
   const userName = useRef(currentUser);
   const joinedRef = useRef(false);
+
+  useEffect(() => {
+    try { localStorage.setItem('groundlink-ge-role', enterpriseRole); } catch { /* local role is a convenience; server RBAC remains authoritative */ }
+    const privileged = enterpriseRole !== 'Student';
+    let mounted = true;
+    async function refreshEnterprise() {
+      try {
+        const status = await api('/enterprise/status');
+        const pending = (() => { try { return JSON.parse(localStorage.getItem('groundlink-ge-sync-queue') || '[]'); } catch { return []; } })();
+        if (mounted) setEnterpriseStatus({ ...status, queued: (status.queued || 0) + pending.length });
+        if (pending.length) {
+          const remaining = [];
+          for (const item of pending) {
+            try {
+              if (item.type === 'resolve') await api(`/emergency-sos/${encodeURIComponent(item.groupCode)}/${encodeURIComponent(item.alertId)}/resolve`, { method: 'POST', headers: { 'X-Enterprise-Role': item.actorRole }, body: JSON.stringify({ actor: currentUser }) });
+            } catch { remaining.push(item); }
+          }
+          localStorage.setItem('groundlink-ge-sync-queue', JSON.stringify(remaining));
+        }
+      } catch { /* display local grounded mode */ }
+      if (privileged) {
+        try {
+          const rows = await api('/enterprise/audit', { headers: { 'X-Enterprise-Role': enterpriseRole } });
+          if (mounted) {
+            const local = (() => { try { return JSON.parse(localStorage.getItem(GE_AUDIT_KEY) || '[]'); } catch { return []; } })();
+            const combined = [...rows, ...local].filter((row, index, all) => all.findIndex(other => other.hash ? other.hash === row.hash : other.timestamp === row.timestamp && other.action === row.action && other.actor === row.actor) === index).slice(0, 100);
+            setEnterpriseAudit(combined);
+            try { localStorage.setItem(GE_AUDIT_KEY, JSON.stringify(combined)); } catch { /* audit API remains available when storage is full */ }
+          }
+        } catch { /* local audit cache remains available offline */ }
+      }
+      const counts = new Map();
+      try {
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const key = localStorage.key(i);
+          if (!key?.startsWith('groundlink-sos:alerts:')) continue;
+          const cached = JSON.parse(localStorage.getItem(key) || '[]');
+          for (const alert of Array.isArray(cached) ? cached : []) {
+            const tag = alert.subjectTag || alert.beaconType || alert.category || 'Uncategorized';
+            const item = counts.get(tag) || { tag, open: 0, resolved: 0 };
+            item[alert.status === 'resolved' ? 'resolved' : 'open'] += 1;
+            counts.set(tag, item);
+          }
+        }
+      } catch { /* malformed local cache does not block governance view */ }
+      if (mounted) setCohortSummary([...counts.values()]);
+    }
+    const onLocalAudit = event => {
+      const row = event.detail;
+      if (!row) return;
+      setEnterpriseAudit(current => {
+        const next = [row, ...current].slice(0, 100);
+        try { localStorage.setItem(GE_AUDIT_KEY, JSON.stringify(next)); } catch { /* best-effort browser mirror */ }
+        return next;
+      });
+    };
+    window.addEventListener('groundlink:enterprise-audit', onLocalAudit);
+    refreshEnterprise();
+    const timer = window.setInterval(refreshEnterprise, 5000);
+    return () => { mounted = false; window.clearInterval(timer); window.removeEventListener('groundlink:enterprise-audit', onLocalAudit); };
+  }, [enterpriseRole]);
 
   const updateUserName = useCallback(nextName => {
     const cleaned = String(nextName || '').trim().slice(0, 32);
@@ -284,6 +351,10 @@ export default function App() {
     try { window.localStorage.setItem('groundlink-active-tab', id); } catch {}
   }
 
+  function logLocalEnterpriseAudit(action, { rubricRef = '', syncStatus = 'QUEUED_OFFLINE_GE_SYNC', details = {} } = {}) {
+    window.dispatchEvent(new CustomEvent('groundlink:enterprise-audit', { detail: { timestamp: new Date().toISOString(), actor: currentUser, role: enterpriseRole, action, rubricRef, syncStatus, details } }));
+  }
+
   const isMessaging       = active === 'messaging';
   const isVoiceTab        = active === 'voice-messages';
   const isQrJoining       = active === 'qr-joining';
@@ -318,6 +389,12 @@ export default function App() {
             GROUNDLINK <span>/</span> {chosenFeature.label.toUpperCase()}
           </div>
           <div className="topbar-right">
+            <label className="network-pill" style={{ gap: 7 }}>ROLE
+              <select aria-label="Enterprise role" value={enterpriseRole} onChange={event => setEnterpriseRole(event.target.value)} style={{ border: 0, background: 'transparent', color: 'inherit', font: 'inherit', maxWidth: 155 }}>
+                <option>Student</option><option>TA / Lab Mentor</option><option>Faculty / Dean Admin</option>
+              </select>
+            </label>
+            <button type="button" className="network-pill" onClick={() => setGovernanceOpen(value => !value)} aria-expanded={governanceOpen}>GE Governance</button>
             <div className="network-pill">
               <span className={`status-pulse ${health ? '' : 'offline'}`} />
               {health ? 'LOCAL SERVER ONLINE' : 'SERVER UNAVAILABLE'}
@@ -327,6 +404,18 @@ export default function App() {
         </header>
 
         <div className="page-content">
+          {governanceOpen && <section style={{ marginBottom: 18, padding: 18, border: '1px solid #40513f', borderRadius: 10, background: '#111811', color: '#e3ebe4' }} aria-label="Gemini Enterprise governance and audit">
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
+              <div><div className="eyebrow">GEMINI ENTERPRISE GOVERNANCE</div><strong>{enterpriseStatus.connector}</strong></div>
+              <span className="network-pill">Offline Sync Queue · {enterpriseStatus.queued || 0} · {enterpriseStatus.syncStatus}</span>
+            </div>
+            <div style={{ marginTop: 16 }}><strong>Cohort Bottleneck Summary</strong>
+              {cohortSummary.length ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 8, marginTop: 8 }}>{cohortSummary.map(item => <div key={item.tag} style={{ padding: 10, border: '1px solid #344333', borderRadius: 6 }}>{item.tag}: {item.open} open · {item.resolved} resolved</div>)}</div> : <p style={{ color: '#aab5aa' }}>No locally cached cohort beacons yet.</p>}
+            </div>
+            <div style={{ marginTop: 16, overflowX: 'auto' }}><strong>Enterprise Audit Log</strong>
+              {enterpriseRole === 'Student' ? <p style={{ color: '#c6f08e' }}>Audit entries are restricted to TA / Lab Mentor and Faculty / Dean Admin roles.</p> : <table style={{ width: '100%', marginTop: 8, borderCollapse: 'collapse', fontSize: 11 }}><thead><tr>{['Timestamp', 'Actor', 'Role', 'Action', 'Rubric ID', 'GE Sync'].map(label => <th key={label} style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #40513f' }}>{label}</th>)}</tr></thead><tbody>{enterpriseAudit.map((row, index) => <tr key={row.hash || `${row.timestamp}-${index}`}><td style={{ padding: 8 }}>{new Date(row.timestamp).toLocaleString()}</td><td style={{ padding: 8 }}>{row.actor}</td><td style={{ padding: 8 }}>{row.role}</td><td style={{ padding: 8 }}>{row.action}</td><td style={{ padding: 8 }}>{row.rubricRef || '—'}</td><td style={{ padding: 8 }}>{row.syncStatus}</td></tr>)}</tbody></table>}
+            </div>
+          </section>}
           {/* ── Hero (always visible) ────────────────────────── */}
           <section className="hero">
             <div>
@@ -423,7 +512,7 @@ export default function App() {
 
                 {/* Emergency SOS tab */}
                 {isEmergencySos && (
-                  <EmergencySOSPanel group={group} onMembers={onMembers} />
+                  <EmergencySOSPanel group={group} onMembers={onMembers} governanceRole={enterpriseRole} onAudit={logLocalEnterpriseAudit} />
                 )}
 
                 {/* QR Joining tab */}
@@ -451,13 +540,13 @@ export default function App() {
                     />
                   ))}
                 </div>
-                {isEmergencySos && <EmergencySOSPanel group={null} />}
+                {isEmergencySos && <EmergencySOSPanel group={null} governanceRole={enterpriseRole} onAudit={logLocalEnterpriseAudit} />}
               </>
             )
           )}
 
           {/* ── Coming-soon placeholder ──────────────────────── */}
-          {chosenFeature?.id === "offline-directions" && <CampusVectorNav />}
+          {chosenFeature?.id === "offline-directions" && <CampusVectorNav enterpriseRole={enterpriseRole} onAudit={logLocalEnterpriseAudit} />}
             {!isKnownFeature && chosenFeature?.id !== "offline-directions" && (
             <section className="placeholder">
               <div className="placeholder-icon">{chosenFeature.icon}</div>

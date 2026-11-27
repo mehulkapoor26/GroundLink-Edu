@@ -1,5 +1,6 @@
 import { createId } from '../utils/ids.js';
 import { getStore, updateStore } from './storage.js';
+import { getRubricGrounding, normalizeEnterpriseRole, recordEnterpriseAudit } from './ge-enterprise.js';
 
 export const SOS_CATEGORIES = ['DSA & Coding', 'Lab Hardware', 'Fieldwork Checkpoint', 'Mentor / TA Help'];
 
@@ -56,7 +57,7 @@ export async function listSosAlerts(groupCode) {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-export async function createSosAlert({ groupCode, category, note, zone, reporter, text, transcript, lat, lng, beaconType, subjectTag, role }) {
+export async function createSosAlert({ groupCode, category, note, zone, reporter, text, transcript, lat, lng, beaconType, subjectTag, role, governanceRole }) {
   const code = normalizeGroupCode(groupCode);
   const normalizedCategory = String(category || '').trim();
   if (!SOS_CATEGORIES.includes(normalizedCategory)) return { error: 'Choose a valid learning beacon category' };
@@ -68,6 +69,8 @@ export async function createSosAlert({ groupCode, category, note, zone, reporter
     Number.isFinite(latitude) && Number.isFinite(longitude) &&
     Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
   const classification = classifySosSeverity({ category: normalizedCategory, zone: normalizedZone, text: normalizedText });
+  const grounding = getRubricGrounding(normalizedCategory);
+  const normalizedRole = normalizeEnterpriseRole(governanceRole || role);
   const createdAt = new Date().toISOString();
 
   const alert = {
@@ -77,6 +80,9 @@ export async function createSosAlert({ groupCode, category, note, zone, reporter
     ...(beaconType ? { beaconType: String(beaconType).trim().slice(0, 80) } : {}),
     ...(subjectTag ? { subjectTag: String(subjectTag).trim().slice(0, 80) } : {}),
     ...(role ? { role: String(role).trim().slice(0, 40) } : {}),
+    governanceRole: normalizedRole,
+    ...grounding,
+    syncStatus: 'QUEUED_OFFLINE_GE_SYNC',
     note: String(note || normalizedText).trim().slice(0, 180),
     text: normalizedText,
     zone: normalizedZone,
@@ -113,10 +119,14 @@ export async function createSosAlert({ groupCode, category, note, zone, reporter
     }
     return { alert, surgeAlerts: zoneAlerts.map(item => ({ ...item, acknowledgements: [...(item.acknowledgements || [])] })) };
   });
+  if (result?.alert) {
+    await recordEnterpriseAudit({ actor: reporter, role: normalizedRole, action: 'GE_RUBRIC_HINT_LOOKUP', rubricRef: grounding.rubricRef, syncStatus: alert.syncStatus, details: { category: normalizedCategory } });
+    await recordEnterpriseAudit({ actor: reporter, role: normalizedRole, action: 'DOUBT_BEACON_CREATED', rubricRef: grounding.rubricRef, syncStatus: alert.syncStatus, details: { groupCode: code, category: normalizedCategory, alertId: alert.id } });
+  }
   return result || { error: 'Group not found' };
 }
 
-export async function updateSosAlert({ groupCode, alertId, action, actor }) {
+export async function updateSosAlert({ groupCode, alertId, action, actor, role = 'TA / Lab Mentor' }) {
   const code = normalizeGroupCode(groupCode);
   const name = normalizeName(actor);
   return updateStore(store => {
@@ -139,6 +149,7 @@ export async function updateSosAlert({ groupCode, alertId, action, actor }) {
         alert.status = 'resolved';
         alert.resolvedBy = name;
         alert.resolvedAt = new Date().toISOString();
+      recordEnterpriseAudit({ actor: name, role, action: 'DOUBT_BEACON_RESOLVED', rubricRef: alert.rubricRef, syncStatus: alert.syncStatus, details: { groupCode: code, alertId: alert.id } }).catch(() => {});
         alert.updatedAt = alert.resolvedAt;
         if (alert.dispatch) alert.dispatch.status = 'Resolved';
       }
@@ -174,7 +185,7 @@ export async function dispatchSosVolunteer({ groupCode, alertId, volunteer, volu
   });
 }
 
-export async function updateSosVolunteerStatus({ groupCode, alertId, status, actor, actorId }) {
+export async function updateSosVolunteerStatus({ groupCode, alertId, status, actor, actorId, role = 'TA / Lab Mentor' }) {
   const code = normalizeGroupCode(groupCode);
   const name = normalizeName(actor);
   const allowedStatuses = ['Accepted - En Route', 'Resolved'];
@@ -197,6 +208,7 @@ export async function updateSosVolunteerStatus({ groupCode, alertId, status, act
       alert.status = 'resolved';
       alert.resolvedBy = name;
       alert.resolvedAt = updatedAt;
+      recordEnterpriseAudit({ actor: name, role, action: 'DOUBT_BEACON_RESOLVED', rubricRef: alert.rubricRef, syncStatus: alert.syncStatus, details: { groupCode: code, alertId: alert.id } }).catch(() => {});
     }
     return { alert };
   });

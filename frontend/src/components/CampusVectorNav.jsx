@@ -73,6 +73,9 @@ function normalizeAlert(input) {
     message: String(alert.note || alert.message || alert.text || alert.category || 'Learning beacon'),
     category: String(alert.category || alert.beaconType || 'Other'),
     groupCode: alert.groupCode || '',
+    groundedHint: String(alert.groundedHint || ''),
+    rubricRef: String(alert.rubricRef || ''),
+    syncStatus: String(alert.syncStatus || 'QUEUED_OFFLINE_GE_SYNC'),
     createdAt,
     updatedAt: alert.updatedAt || createdAt,
     time: Number.isNaN(date.getTime()) ? String(createdAt) : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -125,7 +128,7 @@ function distanceLabel(meters) {
   return `${Math.round(meters).toLocaleString()} m`;
 }
 
-export default function CampusVectorNav() {
+export default function CampusVectorNav({ enterpriseRole = 'Student', onAudit = () => {} }) {
   const [position, setPosition] = useState(null);
   const positionRef = useRef(null);
   const lastGpsFix = useRef(null);
@@ -322,9 +325,19 @@ export default function CampusVectorNav() {
   }
 
   async function markResolved(alert) {
-    try {
-      if (alert.groupCode) await api(`/sos/${encodeURIComponent(alert.groupCode)}/${encodeURIComponent(alert.id)}/resolve`, { method: 'POST', body: JSON.stringify({ actor: 'Fieldwork peer' }) });
-      const resolved = { ...alert, status: 'resolved', updatedAt: new Date().toISOString() };
+    const resolved = { ...alert, status: 'resolved', updatedAt: new Date().toISOString() };
+    if (alert.groupCode) {
+      try {
+        await api(`/emergency-sos/${encodeURIComponent(alert.groupCode)}/${encodeURIComponent(alert.id)}/resolve`, { method: 'POST', headers: { 'X-Enterprise-Role': enterpriseRole }, body: JSON.stringify({ actor: 'Fieldwork peer' }) });
+      } catch {
+        try {
+          const queue = JSON.parse(localStorage.getItem('groundlink-ge-sync-queue') || '[]');
+          queue.push({ type: 'resolve', groupCode: alert.groupCode, alertId: alert.id, actorRole: enterpriseRole, queuedAt: resolved.updatedAt });
+          localStorage.setItem('groundlink-ge-sync-queue', JSON.stringify(queue));
+        } catch { /* In-memory resolution still proceeds. */ }
+      }
+    }
+    {
       setAlerts(current => current.filter(item => item.id !== alert.id));
       try {
         for (let i = 0; i < localStorage.length; i += 1) {
@@ -337,12 +350,13 @@ export default function CampusVectorNav() {
         }
       } catch { /* Keep the in-memory radar responsive if storage is unavailable. */ }
       window.dispatchEvent(new CustomEvent('groundlink:sos-alert', { detail: resolved }));
+      onAudit('DOUBT_BEACON_RESOLVED', { rubricRef: alert.rubricRef, syncStatus: alert.syncStatus, details: { alertId: alert.id, category: alert.category } });
       if (typeof BroadcastChannel !== 'undefined') {
         const channel = new BroadcastChannel(CHANNEL_NAME);
         channel.postMessage({ type: 'groundlink:sos-alert', payload: resolved });
         channel.close();
       }
-    } catch (error) { console.warn('Could not resolve learning beacon:', error); }
+    }
   }
 
   return (
@@ -415,7 +429,7 @@ export default function CampusVectorNav() {
       {activeAlerts.length ? <div style={styles.list} aria-live="polite">
         {metrics.map(({ alert, distance, direction }) => <div key={alert.id} style={listItemStyle(alert.id === selected?.id)}>
           <span style={styles.pinDot} />
-          <button type="button" onClick={() => setSelectedId(alert.id)} style={styles.alertBody}><strong>{alert.sender} · {alert.category}</strong><span>{alert.message}</span><small>{alert.time}</small></button>
+          <div style={styles.alertBody}><button type="button" onClick={() => setSelectedId(alert.id)} style={styles.alertSelect}><strong>{alert.sender} · {alert.category}</strong><span>{alert.message}</span><small>{alert.time}</small></button>{alert.groundedHint && <span style={styles.hint}><strong>GE · {alert.rubricRef}</strong> {alert.groundedHint}</span>}</div>
           <span style={styles.distance}>{distance === null ? 'GPS unavailable' : <><strong>{distanceLabel(distance)}</strong><small>{direction}</small></>}</span>
           <button type="button" onClick={() => markResolved(alert)} style={styles.button}>Mark Resolved</button>
         </div>)}
@@ -446,7 +460,9 @@ const styles = {
   list: { display: 'grid', gap: 6 },
   emptyList: { padding: '15px 12px', border: '1px dashed #cbd8cc', borderRadius: 10, color: '#758477', textAlign: 'center', fontSize: 11 },
   pinDot: { width: 10, height: 10, flex: '0 0 auto', borderRadius: '50%', background: '#c9342d', boxShadow: '0 0 0 4px #fbe9e7' },
-  alertBody: { display: 'grid', minWidth: 0, flex: 1, gap: 2, textAlign: 'left' },
+  alertBody: { display: 'grid', minWidth: 0, flex: 1, gap: 5, textAlign: 'left' },
+  alertSelect: { display: 'grid', minWidth: 0, gap: 2, padding: 0, border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left' },
+  hint: { padding: '6px 8px', borderRadius: 6, background: '#eff6eb', color: '#435b45', fontSize: 9, lineHeight: 1.4 },
   distance: { display: 'grid', flex: '0 0 auto', gap: 2, color: '#8e302a', textAlign: 'right', fontSize: 10 },
   footer: { marginTop: 10, color: '#879287', fontSize: 9, lineHeight: 1.5 },
 };
