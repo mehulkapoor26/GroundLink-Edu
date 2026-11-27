@@ -36,6 +36,9 @@ const GE_DOUBT_OUTBOX_KEY = 'groundlink-ge-doubt-outbox';
 const GE_RUBRICS_KEY = 'groundlink-ge-rubrics';
 const GE_RUBRIC_OUTBOX_KEY = 'groundlink-ge-rubric-outbox';
 const CHECKLIST_STORAGE_KEY = 'groundlink-study-checklist';
+const STUDY_MATERIALS_KEY = 'groundlink-study-materials';
+const DOUBT_NOTIFICATIONS_KEY = 'groundlink-doubt-notifications';
+const QR_NETWORK_NOTICE = 'QR attendance and QR group join only work on the same local/offline network.';
 const GE_CATEGORIES = ['DSA & Coding', 'Lab Hardware', 'Fieldwork Checkpoint', 'Mentor / TA Help'];
 const vaultInputStyle = { minHeight: 36, padding: '0 9px', border: '1px solid #cbd8ca', borderRadius: 5, background: '#fff', color: '#26382b', font: 'inherit' };
 const toolInputStyle = { minHeight: 38, padding: '0 10px', border: '1px solid #ccd8ca', borderRadius: 6, background: '#fff', color: '#29382d', font: 'inherit' };
@@ -60,13 +63,141 @@ function mergeDoubts(current, incoming) {
 function loadChecklist(key = CHECKLIST_STORAGE_KEY) { try { const value = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
 function loadList(key) { try { const value = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
 function loadTimestamp(key) { try { return Number(localStorage.getItem(key)) || 0; } catch { return 0; } }
+function isLocalHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host === '::1' || host.startsWith('fe80:') || /^(fc|fd)[0-9a-f]*:/i.test(host)) return true;
+  const parts = host.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+  return parts[0] === 10 || (parts[0] === 192 && parts[1] === 168) || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) || (parts[0] === 127);
+}
+function browserIsLocalNetwork() { return globalThis.navigator?.onLine === false || isLocalHost(window.location.hostname); }
+function loadStudyMaterials() { try { const value = JSON.parse(localStorage.getItem(STUDY_MATERIALS_KEY) || '[]'); return Array.isArray(value) ? value : []; } catch { return []; } }
+function loadDoubtNotifications() { try { const value = JSON.parse(localStorage.getItem(DOUBT_NOTIFICATIONS_KEY) || '{"teacher":[],"student":[]}'); return { teacher: Array.isArray(value.teacher) ? value.teacher : [], student: Array.isArray(value.student) ? value.student : [] }; } catch { return { teacher: [], student: [] }; } }
+function saveDoubtNotifications(value) { try { localStorage.setItem(DOUBT_NOTIFICATIONS_KEY, JSON.stringify(value)); } catch { /* Alerts remain available for this session. */ } }
+function addDoubtNotification(role, notification) {
+  const current = loadDoubtNotifications();
+  const rows = current[role].filter(item => item.id !== notification.id);
+  saveDoubtNotifications({ ...current, [role]: [...rows, notification] });
+}
+async function playOfflineNotificationTone(count = 1) {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return false;
+  let context;
+  try {
+    context = new AudioContextClass();
+    if (context.state === 'suspended') await context.resume();
+    const compressor = context.createDynamicsCompressor();
+    compressor.threshold.setValueAtTime(-22, context.currentTime);
+    compressor.knee.setValueAtTime(18, context.currentTime);
+    compressor.ratio.setValueAtTime(12, context.currentTime);
+    compressor.attack.setValueAtTime(0.003, context.currentTime);
+    compressor.release.setValueAtTime(0.16, context.currentTime);
+    const master = context.createGain();
+    master.gain.setValueAtTime(1.8, context.currentTime);
+    compressor.connect(master); master.connect(context.destination);
+    const notes = [1046.5, 1318.5, 1567.98, 2093];
+    const pulse = 0.19;
+    const ringGap = 0.22;
+    const start = context.currentTime + 0.03;
+    for (let ring = 0; ring < Math.min(count, 8); ring += 1) {
+      for (let note = 0; note < notes.length; note += 1) {
+        const at = start + ring * (notes.length * pulse + ringGap) + note * pulse;
+        const oscillator = context.createOscillator();
+        const envelope = context.createGain();
+        oscillator.type = 'triangle';
+        oscillator.frequency.setValueAtTime(notes[note], at);
+        envelope.gain.setValueAtTime(0.0001, at);
+        envelope.gain.exponentialRampToValueAtTime(0.72, at + 0.012);
+        envelope.gain.setValueAtTime(0.72, at + 0.11);
+        envelope.gain.exponentialRampToValueAtTime(0.0001, at + pulse - 0.015);
+        oscillator.connect(envelope); envelope.connect(compressor);
+        oscillator.start(at); oscillator.stop(at + pulse);
+      }
+    }
+    window.setTimeout(() => context.close().catch(() => {}), Math.min(count, 8) * (notes.length * pulse + ringGap) * 1000 + 500);
+    return true;
+  } catch { if (context) context.close().catch(() => {}); return false; }
+}
+function decodePdfLiteral(value) {
+  return value.replace(/\\(\\|\(|\)|n|r|t|b|f|\r?\n|[0-7]{1,3})/g, (_, escape) => {
+    if (escape === 'n') return '\n'; if (escape === 'r') return '\r'; if (escape === 't') return '\t';
+    if (escape === 'b') return '\b'; if (escape === 'f') return '\f';
+    if (/^[0-7]/.test(escape)) return String.fromCharCode(parseInt(escape, 8));
+    return escape === '\r' || escape === '\n' ? '' : escape;
+  });
+}
+function extractPdfStrings(source) {
+  const parts = [];
+  const literalPattern = /\(((?:\\.|[^\\)])*)\)\s*Tj\b/g;
+  let match;
+  while ((match = literalPattern.exec(source))) parts.push(decodePdfLiteral(match[1]));
+  const arrayPattern = /\[([\s\S]*?)\]\s*TJ\b/g;
+  while ((match = arrayPattern.exec(source))) {
+    const strings = match[1].matchAll(/\(((?:\\.|[^\\)])*)\)/g);
+    for (const item of strings) parts.push(decodePdfLiteral(item[1]));
+  }
+  const hexPattern = /<([0-9a-f\s]+)>\s*Tj\b/gi;
+  while ((match = hexPattern.exec(source))) {
+    const hex = match[1].replace(/\s/g, '');
+    const bytes = Uint8Array.from(hex.match(/.{1,2}/g) || [], pair => parseInt(pair.padEnd(2, '0'), 16));
+    try { parts.push(new TextDecoder(bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8').decode(bytes)); } catch { /* skip unreadable PDF text */ }
+  }
+  return parts.join(' ');
+}
+function scanPdfReadableText(source) {
+  return (source.match(/[\x20-\x7e]{10,}/g) || [])
+    .map(run => run.replace(/\s+/g, ' ').trim())
+    .filter(run => /[a-z]{3}/i.test(run) && !/^\/?(?:Type|Length|Filter|FlateDecode|DecodeParms|stream|endstream|endobj|obj|xref|trailer|Catalog|Pages|Page|Font|Resources|Contents)\b/i.test(run))
+    .filter(run => run.split(/\s+/).length >= 3)
+    .join('\n');
+}
+function normalizeStudyText(value) {
+  return String(value || '')
+    .replace(/\b(?:([A-Za-z])\s+){2,}([A-Za-z])\b/g, match => match.replace(/\s+/g, ''))
+    .replace(/[\t\f\v ]+/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ ]*\n[ ]*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+async function extractPdfText(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const source = new TextDecoder('latin1').decode(bytes);
+  const sources = [source, new TextDecoder('utf-8').decode(bytes)];
+  if ('DecompressionStream' in globalThis) {
+    const streamPattern = /stream\r?\n/g;
+    let match;
+    while ((match = streamPattern.exec(source))) {
+      const objectStart = source.lastIndexOf('obj', match.index);
+      const dictionary = source.slice(Math.max(0, objectStart < 0 ? match.index - 5000 : objectStart), match.index);
+      if (!dictionary.includes('FlateDecode')) continue;
+      const end = source.indexOf('endstream', match.index + match[0].length);
+      if (end < 0) continue;
+      let startByte = match.index + match[0].length;
+      let endByte = end;
+      while (endByte > startByte && (bytes[endByte - 1] === 10 || bytes[endByte - 1] === 13)) endByte -= 1;
+      try {
+        const compressed = new Blob([bytes.slice(startByte, endByte)]).stream().pipeThrough(new DecompressionStream('deflate'));
+        const expanded = new Uint8Array(await new Response(compressed).arrayBuffer());
+        sources.push(new TextDecoder('latin1').decode(expanded), new TextDecoder('utf-8').decode(expanded));
+      } catch { /* scanned or unsupported PDF streams fall back to readable text runs */ }
+    }
+  }
+  const operatorText = [...new Set(sources.map(extractPdfStrings).map(text => text.trim()).filter(Boolean))].join(' ').replace(/\s+/g, ' ').trim();
+  if (operatorText.length >= 40) return normalizeStudyText(operatorText);
+  const scannedText = [...new Set(sources.map(scanPdfReadableText).map(text => text.trim()).filter(Boolean))].join('\n');
+  return normalizeStudyText([operatorText, scannedText].filter(Boolean).join('\n').slice(0, 200000));
+}
 function syncLabel(status) { return status === 'QUEUED_OFFLINE_GE_SYNC' ? 'Waiting offline' : status === 'LOCAL_DEMO' ? 'Sample' : status === 'SYNCED_GE_CLOUD' ? 'Synced' : 'Local'; }
 function roleLabel(role) { return role === 'TA / Lab Mentor' ? 'Teacher' : role === 'Faculty / Dean Admin' ? 'Dean' : role; }
 
 export default function App() {
-  const initialCode = new URLSearchParams(window.location.search).get('join');
+  const initialParams = new URLSearchParams(window.location.search);
+  const initialCode = initialParams.get('join');
+  const initialAttendanceCode = initialParams.get('attendance');
   const [active, setActive] = useState(() => {
     if (initialCode) return 'messaging';
+    if (initialAttendanceCode) return 'lab-console';
     try {
       const savedTab = window.localStorage.getItem('groundlink-active-tab') || 'messaging';
       if (savedTab === 'offline-directions') return 'rubric-vault';
@@ -85,6 +216,7 @@ export default function App() {
   const [speakers, setSpeakers]       = useState([]);
   const [membersOnline, setMembersOnline] = useState(0);
   const [health, setHealth]           = useState(false);
+  const [isLocalNetwork, setIsLocalNetwork] = useState(browserIsLocalNetwork);
   const [enterpriseRole, setEnterpriseRole] = useState(() => { try { return localStorage.getItem('groundlink-ge-role') || 'Student'; } catch { return 'Student'; } });
   const [rubricPreviewCategory, setRubricPreviewCategory] = useState('DSA & Coding');
   const [rubricDoubt, setRubricDoubt] = useState('');
@@ -94,6 +226,14 @@ export default function App() {
   const [rubricEditor, setRubricEditor] = useState({ rubricRef: GE_RUBRIC_PREVIEW['DSA & Coding'].rubricRef, module: GE_RUBRIC_PREVIEW['DSA & Coding'].module, checkpoint: '', promptRule: GE_RUBRIC_PREVIEW['DSA & Coding'].promptRule, checkpointIndex: 'new' });
   const [rubricVaultCategory, setRubricVaultCategory] = useState('DSA & Coding');
   const [rubricSaveMessage, setRubricSaveMessage] = useState('');
+  const [studyMaterials, setStudyMaterials] = useState(loadStudyMaterials);
+  const notificationPlayback = useRef(false);
+  const [studyMaterialSelection, setStudyMaterialSelection] = useState('all');
+  const [studyNotesDraft, setStudyNotesDraft] = useState('');
+  const [studyQuestion, setStudyQuestion] = useState('');
+  const [studyAnswer, setStudyAnswer] = useState(null);
+  const [studyMaterialMessage, setStudyMaterialMessage] = useState('');
+  const [studyFileBusy, setStudyFileBusy] = useState(false);
   const [personalChecklist, setPersonalChecklist] = useState(loadChecklist);
   const [personalChecklistInput, setPersonalChecklistInput] = useState('');
   const [groupWorkspaceState, setGroupWorkspaceState] = useState({ key: '', checklist: [], polls: [], checklistUpdatedAt: 0, pollsUpdatedAt: 0 });
@@ -118,6 +258,17 @@ export default function App() {
   const userName = useRef(currentUser);
   const joinedRef = useRef(false);
   const applyGroupWorkspaceRef = useRef(null);
+
+  useEffect(() => {
+    const updateNetwork = () => setIsLocalNetwork(browserIsLocalNetwork());
+    window.addEventListener('online', updateNetwork);
+    window.addEventListener('offline', updateNetwork);
+    updateNetwork();
+    return () => {
+      window.removeEventListener('online', updateNetwork);
+      window.removeEventListener('offline', updateNetwork);
+    };
+  }, []);
 
   useEffect(() => {
     try { localStorage.setItem('groundlink-ge-role', enterpriseRole); } catch { /* local role is a convenience; server RBAC remains authoritative */ }
@@ -271,19 +422,18 @@ export default function App() {
     catch { /* ignore */ }
 
     const restoreOnline = initialCode
-      ? api(`/groups/${encodeURIComponent(initialCode)}/join`, { method: 'POST', body: JSON.stringify({}) })
-      : savedGroupId
-        ? api(`/groups/id/${encodeURIComponent(savedGroupId)}`)
-        : Promise.resolve(null);
+      ? (isLocalNetwork ? api(`/groups/${encodeURIComponent(initialCode)}/join`, { method: 'POST', body: JSON.stringify({}) }) : Promise.resolve(null))
+      : savedGroupId ? api(`/groups/id/${encodeURIComponent(savedGroupId)}`) : Promise.resolve(null);
     const restore = restoreOnline.catch(async () => initialCode
-      ? getCachedGroupByCode(initialCode)
+      ? (isLocalNetwork ? getCachedGroupByCode(initialCode) : null)
       : getCachedGroup(savedGroupId));
 
     restore.then(restoredGroup => {
+      if (initialCode && !isLocalNetwork) { setJoinError(QR_NETWORK_NOTICE); return; }
       if (mounted && restoredGroup) setActiveGroup(restoredGroup);
     }).catch(() => {});
     return () => { mounted = false; };
-  }, [initialCode, setActiveGroup]);
+  }, [initialCode, setActiveGroup, isLocalNetwork]);
 
   // ── Single socket subscription — lives as long as group is active ─
   // This runs once per group.code change, not per tab switch.
@@ -459,6 +609,25 @@ export default function App() {
     [active]
   );
 
+  async function playRoleNotifications(role = enterpriseRole) {
+    if (notificationPlayback.current || !['Student', 'TA / Lab Mentor'].includes(role)) return;
+    const queue = loadDoubtNotifications();
+    const key = role === 'Student' ? 'student' : 'teacher';
+    const pending = queue[key].filter(item => !item.heard && (key !== 'student' || item.studentName === currentUser));
+    if (!pending.length) return;
+    notificationPlayback.current = true;
+    try {
+      if (await playOfflineNotificationTone(pending.length)) {
+        const ids = new Set(pending.map(item => item.id));
+        saveDoubtNotifications({ ...queue, [key]: queue[key].map(item => ids.has(item.id) ? { ...item, heard: true, heardAt: new Date().toISOString() } : item) });
+      }
+    } finally { notificationPlayback.current = false; }
+  }
+
+  useEffect(() => {
+    if (active === 'ge-portal') playRoleNotifications(enterpriseRole);
+  }, [active, enterpriseRole, currentUser]);
+
   function selectFeature(id) {
     setActive(id);
     setMobileNav(false);
@@ -483,6 +652,7 @@ export default function App() {
     const now = new Date().toISOString();
     const id = `doubt-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}`;
     const doubt = { id, studentName: currentUser, category: rubricPreviewCategory, doubtText: text, groundedHint: selectedRubric.hint, rubricRef: selectedRubric.rubricRef, rubricCheckpoint: selectedRubric.checkpoints?.[0] || selectedRubric.checkpoint, rubricCheckpoints: selectedRubric.checkpoints, rubricModule: selectedRubric.module, rubricPromptRule: selectedRubric.promptRule, status: 'open', teacherAnswer: '', teacherName: '', createdAt: now, updatedAt: now, syncStatus: 'QUEUED_OFFLINE_GE_SYNC' };
+    addDoubtNotification('teacher', { id, doubtId: id, studentName: currentUser, createdAt: now, heard: false });
     setDoubts(current => { const next = mergeDoubts(current, [doubt]); persistLocalDoubts(next); return next; });
     logLocalEnterpriseAudit('GE_RUBRIC_HINT_LOOKUP', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: id } });
     logLocalEnterpriseAudit('DOUBT_SUBMITTED', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: id } });
@@ -498,6 +668,7 @@ export default function App() {
     if (enterpriseRole === 'Student') return;
     const teacherAnswer = String(answer || '').trim();
     const updated = { ...doubt, teacherAnswer, teacherName: currentUser, status: 'resolved', updatedAt: new Date().toISOString(), syncStatus: 'QUEUED_OFFLINE_GE_SYNC' };
+    if (teacherAnswer) addDoubtNotification('student', { id: `${doubt.id}:${updated.updatedAt}`, doubtId: doubt.id, studentName: doubt.studentName, createdAt: updated.updatedAt, heard: false });
     setDoubts(current => { const next = mergeDoubts(current, [updated]); persistLocalDoubts(next); return next; });
     if (teacherAnswer) logLocalEnterpriseAudit('DOUBT_ANSWERED_BY_TEACHER', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: doubt.id, studentName: doubt.studentName } });
     logLocalEnterpriseAudit('DOUBT_RESOLVED_BY_TEACHER', { rubricRef: doubt.rubricRef, details: { category: doubt.category, doubtId: doubt.id, studentName: doubt.studentName } });
@@ -546,6 +717,101 @@ export default function App() {
       } catch { /* The current in-memory and local rubric copy remains active. */ }
       setRubricSaveMessage('Saved offline. This checkpoint will sync to the backend when it is reachable.');
     }
+  }
+
+  function storeStudyMaterials(next) {
+    setStudyMaterials(next);
+    try { localStorage.setItem(STUDY_MATERIALS_KEY, JSON.stringify(next)); setStudyMaterialMessage('Saved on this device.'); }
+    catch { setStudyMaterialMessage('Saved for this session, but device storage is full.'); }
+  }
+  async function uploadStudyMaterial(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    if (!['pdf', 'txt', 'md', 'csv'].includes(extension)) { setStudyMaterialMessage('Choose a PDF, TXT, MD, or CSV file.'); return; }
+    if (file.size > 400 * 1024) { setStudyMaterialMessage('Choose a file under 400 KB to save it offline.'); return; }
+    setStudyFileBusy(true);
+    setStudyMaterialMessage('Reading file on this device…');
+    try {
+      const text = extension === 'pdf' ? await extractPdfText(file) : (await file.text()).slice(0, 200000);
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not save this file.'));
+        reader.readAsDataURL(file);
+      });
+      const item = { id: `material-${globalThis.crypto?.randomUUID?.() || Date.now()}`, name: file.name, type: extension, size: file.size, rawText: text.slice(0, 200000), text: normalizeStudyText(text).slice(0, 200000), dataUrl, createdAt: new Date().toISOString(), note: '' };
+      const next = [item, ...studyMaterials];
+      if (JSON.stringify(next).length > 3_700_000) { setStudyMaterialMessage('Device storage is full. Remove an older file first.'); return; }
+      storeStudyMaterials(next);
+      setStudyMaterialSelection(item.id);
+    } catch (error) {
+      setStudyMaterialMessage(error.message || 'Could not read this file.');
+    } finally { setStudyFileBusy(false); }
+  }
+  function saveStudyNotes(event) {
+    event.preventDefault();
+    const text = studyNotesDraft.trim();
+    if (!text) return;
+    const item = { id: `notes-${globalThis.crypto?.randomUUID?.() || Date.now()}`, name: 'Pasted Study Notes', type: 'txt', size: text.length, rawText: text.slice(0, 200000), text: normalizeStudyText(text).slice(0, 200000), createdAt: new Date().toISOString(), note: '' };
+    const next = [item, ...studyMaterials];
+    if (JSON.stringify(next).length > 3_700_000) { setStudyMaterialMessage('Device storage is full. Remove an older file first.'); return; }
+    storeStudyMaterials(next);
+    setStudyMaterialSelection(item.id);
+    setStudyNotesDraft('');
+  }
+  function removeStudyMaterial(id) {
+    const next = studyMaterials.filter(item => item.id !== id);
+    storeStudyMaterials(next);
+    if (studyMaterialSelection === id) setStudyMaterialSelection('all');
+    setStudyAnswer(null);
+  }
+  function updateStudyMaterialText(id, text) {
+    setStudyMaterials(current => current.map(item => item.id === id ? { ...item, text: text.slice(0, 200000), note: '' } : item));
+  }
+  function persistStudyMaterialText() {
+    try { localStorage.setItem(STUDY_MATERIALS_KEY, JSON.stringify(studyMaterials)); setStudyMaterialMessage('Text saved on this device.'); }
+    catch { setStudyMaterialMessage('Text is available for this session, but device storage is full.'); }
+  }
+  function answerFromStudyMaterials(event) {
+    event.preventDefault();
+    const question = studyQuestion.trim();
+    if (!question) return;
+    const selected = studyMaterialSelection === 'all' ? studyMaterials : studyMaterials.filter(item => item.id === studyMaterialSelection);
+    const ignored = new Set(['a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'did', 'do', 'does', 'for', 'from', 'have', 'has', 'how', 'i', 'in', 'is', 'it', 'me', 'of', 'on', 'or', 'please', 'tell', 'that', 'the', 'this', 'to', 'was', 'what', 'when', 'where', 'which', 'who', 'why', 'will', 'with', 'you', 'your']);
+    const normalizedQuestion = normalizeStudyText(question).toLowerCase().replace(/[^a-z0-9\s-]/g, ' ');
+    const terms = [...new Set((normalizedQuestion.match(/[a-z0-9]+/g) || []).filter(term => term.length > 1 && !ignored.has(term)))];
+    const phrases = [];
+    for (let size = 2; size <= 3; size += 1) for (let index = 0; index <= terms.length - size; index += 1) phrases.push(terms.slice(index, index + size).join(' '));
+    const topicWords = new Set(terms);
+    const topicGroups = [
+      ['syllabus', 'course', 'curriculum', 'unit', 'module', 'topic', 'subject', 'chapter'],
+      ['evaluation', 'assessment', 'exam', 'test', 'grading', 'marks'],
+      ['lab', 'practical', 'experiment', 'hardware'],
+    ];
+    for (const group of topicGroups) if (terms.some(term => group.includes(term))) group.forEach(term => topicWords.add(term));
+    const matches = [];
+    for (const material of selected) {
+      const raw = String(material.rawText || '');
+      const cleaned = normalizeStudyText(material.text || raw);
+      const searchable = normalizeStudyText(`${cleaned}\n${raw}`);
+      const snippets = searchable.split(/\n{2,}|(?<=[.!?])\s+|\n+/).map(text => normalizeStudyText(text)).filter(Boolean);
+      for (const snippet of snippets) {
+        const content = snippet.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').replace(/\s+/g, ' ').trim();
+        const words = content.split(/\s+/);
+        const exactScore = terms.reduce((total, term) => total + (words.includes(term) ? 4 : words.some(word => word.startsWith(term) || term.startsWith(word) && word.length >= 3 ? true : false) ? 2 : 0), 0);
+        const relatedScore = [...topicWords].filter(term => !terms.includes(term)).reduce((total, term) => total + (words.includes(term) ? 1 : 0), 0);
+        const phraseScore = phrases.reduce((total, phrase) => total + (content.includes(phrase) ? 3 : 0), 0);
+        const score = exactScore + relatedScore + phraseScore;
+        if (score > 0) matches.push({ name: material.name, snippet: snippet.slice(0, 420), score });
+      }
+    }
+    matches.sort((a, b) => b.score - a.score);
+    const sources = matches.slice(0, 3);
+    setStudyAnswer(sources.length
+      ? { text: `Answer: ${sources.slice(0, 2).map(source => source.snippet).join(' ')}`, sources }
+      : { text: 'I could not find those terms in the selected material’s extracted text. Try another file or edit its notes.', sources: [] });
   }
 
   const groupStorageId = group ? encodeURIComponent(group.code || group.id) : '';
@@ -733,7 +999,7 @@ export default function App() {
           </div>
           <div className="topbar-right">
             <label className="network-pill" style={{ gap: 7 }}>Role
-              <select aria-label="Your role" value={enterpriseRole} onChange={event => setEnterpriseRole(event.target.value)} style={{ border: 0, background: 'transparent', color: 'inherit', font: 'inherit', maxWidth: 155 }}>
+              <select aria-label="Your role" value={enterpriseRole} onChange={event => { const nextRole = event.target.value; setEnterpriseRole(nextRole); playRoleNotifications(nextRole); }} style={{ border: 0, background: 'transparent', color: 'inherit', font: 'inherit', maxWidth: 155 }}>
                 <option value="Student">Student</option><option value="TA / Lab Mentor">Teacher</option><option value="Faculty / Dean Admin">Dean</option>
               </select>
             </label>
@@ -757,7 +1023,7 @@ export default function App() {
                 Real-time peer doubt routing, lab check-ins, and fieldwork navigation.<br className="desktop-break" />
                 No internet required. Works on your local network.
               </p>
-              <GroupActions onJoined={setActiveGroup} />
+              <GroupActions onJoined={setActiveGroup} allowJoin={isLocalNetwork} networkNotice={QR_NETWORK_NOTICE} />
             </div>
             <div className="hero-graphic" aria-hidden="true">
               <div className="orbit orbit-one" />
@@ -835,20 +1101,36 @@ export default function App() {
               <label style={{ display: 'grid', gap: 4, fontSize: 10, color: '#586b5b' }}>Study Hint rule<textarea rows={2} value={rubricEditor.promptRule} onChange={event => setRubricEditor(current => ({ ...current, promptRule: event.target.value }))} style={{ ...vaultInputStyle, resize: 'vertical', padding: 9 }}/></label>
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}><button type="submit" style={{ minHeight: 38, padding: '0 14px', border: '1px solid #557c49', borderRadius: 6, background: '#285b3d', color: '#fff', fontWeight: 800, cursor: 'pointer' }}>Save Checkpoint</button>{rubricSaveMessage && <span role="status" style={{ color: '#456548', fontSize: 10 }}>{rubricSaveMessage}</span>}</div>
             </form>}
+            {enterpriseRole === 'Student' && <section className="study-tools-section" aria-label="Offline study materials and chat">
+              <div className="study-tools-heading"><h2>Study Materials &amp; Offline Chat</h2><p>Add notes and ask questions using files saved on this device.</p></div>
+              <div className="study-material-grid">
+                <article className="study-tool-card">
+                  <h3>My Study Materials</h3>
+                  <label className="study-file-picker">Add a PDF, TXT, MD, or CSV<input type="file" accept=".pdf,.txt,.md,.csv,application/pdf,text/plain,text/markdown,text/csv" onChange={uploadStudyMaterial} disabled={studyFileBusy} /></label>
+                  <small className="study-material-status">{studyFileBusy ? 'Reading on this device…' : studyMaterialMessage || 'Files stay on this device. No internet is used.'}</small>
+                  <form onSubmit={saveStudyNotes} className="study-notes-form"><label htmlFor="paste-study-notes">Paste Study Notes</label><textarea id="paste-study-notes" rows={4} maxLength={200000} value={studyNotesDraft} onChange={event => setStudyNotesDraft(event.target.value)} placeholder="Paste class notes here…" /><button type="submit" disabled={!studyNotesDraft.trim()}>Save Study Notes</button></form>
+                  <div className="study-material-list">{studyMaterials.length ? studyMaterials.map(item => {
+                    const noPdfText = item.type === 'pdf' && String(item.text || '').trim().length < 40;
+                    return <div key={item.id} className="study-material-row" style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 10, alignItems: 'start' }}><div style={{ minWidth: 0 }}><strong>{item.name}</strong><small>{item.type.toUpperCase()} · Saved offline</small><small className={noPdfText ? 'study-material-warning' : ''}>{noPdfText ? 'No selectable text found in PDF—paste or edit notes below to query offline' : item.text?.trim() ? 'Text extracted and ready to search offline.' : 'No text is available yet. Add notes below.'}</small><textarea aria-label={`Extracted text or notes for ${item.name}`} value={item.text || ''} onChange={event => updateStudyMaterialText(item.id, event.target.value)} onBlur={persistStudyMaterialText} rows={4} maxLength={200000} placeholder={item.type === 'pdf' ? 'No selectable text found in PDF—paste or edit notes below to query offline' : 'Review or add notes for offline questions…'} style={{ width: '100%', marginTop: 7, padding: 8, border: '1px solid #cbd8ca', borderRadius: 6, background: '#fff', color: '#172118', font: 'inherit', fontSize: 11, boxSizing: 'border-box' }} /></div><button type="button" onClick={() => removeStudyMaterial(item.id)} aria-label={`Remove ${item.name}`}>Remove</button></div>;
+                  }) : <p>No study files yet.</p>}</div>
+                </article>
+                <article className="study-tool-card">
+                  <h3>Ask Your Study Materials</h3>
+                  <form onSubmit={answerFromStudyMaterials} className="study-chat-form"><label htmlFor="study-material-select">Use</label><select id="study-material-select" value={studyMaterialSelection} onChange={event => setStudyMaterialSelection(event.target.value)}><option value="all">All Uploaded Materials</option>{studyMaterials.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select><label htmlFor="study-question">Your question</label><textarea id="study-question" rows={3} maxLength={500} value={studyQuestion} onChange={event => setStudyQuestion(event.target.value)} placeholder="Ask anything from your uploaded study material…" /><button type="submit" disabled={!studyQuestion.trim()}>Ask Offline</button></form>
+                  <div className="study-answer" aria-live="polite"><strong>Offline Study Chat</strong>{studyAnswer ? <><p>{studyAnswer.text}</p>{studyAnswer.sources.map((source, index) => <div key={`${source.name}-${index}`} className="study-source"><strong>Source: {source.name}</strong><p>{source.snippet}</p></div>)}</> : <p>Your answer will use only the study materials saved here.</p>}</div>
+                </article>
+              </div>
+            </section>}
           </section>}
 
           {isLabConsole && <section aria-label="Lab and Dean Console" style={{ display: 'grid', gap: 14 }}>
             <div className="section-head"><div><div className="eyebrow">LAB TOOLS · SAVED ON THIS DEVICE</div><h1>Lab &amp; Dean Console</h1><p style={{ margin: '5px 0 0', color: '#718073' }}>Check in, plan study tasks, and review class activity.</p></div></div>
 
-            {enterpriseRole === 'Student' && <div className="checklist-grid">
+            {enterpriseRole === 'Student' && <div className="checklist-grid" style={{ gridTemplateColumns: 'minmax(0, 1fr)' }}>
               <article style={{ padding: 20, border: '1px solid #d8e0d8', borderRadius: 12, background: '#fff', color: '#111827' }}>
                 <div className="eyebrow">JUST FOR YOU</div><h2 style={{ margin: '4px 0 12px', color: '#111827' }}>Personal Checklist</h2>
                 <form onSubmit={addPersonalChecklistItem} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}><input value={personalChecklistInput} onChange={event => setPersonalChecklistInput(event.target.value)} placeholder="Add a personal task" maxLength={140} style={{ ...toolInputStyle, flex: '1 1 220px' }}/><button type="submit" style={toolButtonStyle}>Add Task</button><button type="button" onClick={() => savePersonalChecklist([])} style={toolButtonStyle}>Clear Personal</button></form>
                 {renderChecklistItems(personalChecklist, savePersonalChecklist, 'Personal Checklist')}
-              </article>
-              <article style={{ padding: 20, border: '1px solid #d8e0d8', borderRadius: 12, background: '#fff', color: '#111827' }}>
-                <div className="eyebrow">SHARED WITH THIS GROUP</div><h2 style={{ margin: '4px 0 12px', color: '#111827' }}>Group Checklist</h2>
-                {groupChecklistKey ? <><form onSubmit={addGroupChecklistItem} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} style={{ ...toolInputStyle, flex: '1 1 220px' }}/><button type="submit" style={toolButtonStyle}>Add Task</button><button type="button" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy !== currentUser))} style={toolButtonStyle}>Clear My Tasks</button></form><p className="group-study-note">You can check off anyone’s task. You can remove only your tasks.</p>{renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Checklist', { groupScoped: true })}</> : <p style={{ color: '#64748b', fontSize: 11 }}>Join or create a group to see its checklist.</p>}
               </article>
             </div>}
           </section>}
@@ -872,7 +1154,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <QrAttendancePanel group={group} />
+              <QrAttendancePanel group={group} role={roleLabel(enterpriseRole)} isLocalNetwork={isLocalNetwork} />
             </>
           )}
 
@@ -881,7 +1163,15 @@ export default function App() {
             group ? (
               <>
                 <div className="section-head"><div><div className="eyebrow">LOCAL PEER LEARNING</div><h2>Group Chat &amp; Files</h2><p className="tab-subtitle">Chat, invite classmates, share files, and send voice notes.</p></div><div className="member-count"><span className="status-pulse" />{membersOnline} online</div></div>
-                <GroupActions onJoined={setActiveGroup} />
+                <div style={{ display: 'grid', gridTemplateColumns: enterpriseRole === 'Student' ? 'repeat(auto-fit, minmax(min(100%, 360px), 1fr))' : 'minmax(0, 1fr)', gap: 14, alignItems: 'start' }}>
+                  <GroupActions onJoined={setActiveGroup} allowJoin={isLocalNetwork} networkNotice={QR_NETWORK_NOTICE} />
+                  {enterpriseRole === 'Student' && <section aria-label="Group Tasks" className="group-study-card">
+                    <div className="group-study-card-heading"><div><div className="eyebrow">SHARED WITH THIS GROUP</div><h2>Group Tasks</h2></div><small>{group.name}</small></div>
+                    <form onSubmit={addGroupChecklistItem} className="group-task-form"><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} /><button type="submit" className="button button-primary">Add Task</button><button type="button" className="button button-secondary" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy === currentUser))}>Clear My Tasks</button></form>
+                    <p className="group-study-note">Everyone can check tasks. Only the person who added one can remove it.</p>
+                    {renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Tasks', { groupScoped: true })}
+                  </section>}
+                </div>
 
                 {joinError && <div className="chat-error">{joinError}</div>}
 
@@ -897,7 +1187,7 @@ export default function App() {
                     onUserNameChange={updateUserName}
                     onFileCreated={onFileCreated}
                   />
-                  <InvitePanel group={group} />
+                  <InvitePanel group={group} isLocalNetwork={isLocalNetwork} />
                 </div>
                 <section style={{ marginTop: 18 }}>
                   <div className="section-head"><div><div className="eyebrow">VOICE NOTES</div><h2>Record or listen to a note</h2></div></div>
@@ -906,13 +1196,6 @@ export default function App() {
                   </div>
                 </section>
                 {enterpriseRole === 'Student' && <div className="group-study-tools-grid">
-                  <section aria-label="Group Checklist" className="group-study-card">
-                    <div className="group-study-card-heading"><div><div className="eyebrow">SHARED WITH THIS GROUP</div><h2>Group Checklist</h2></div><small>{group.name}</small></div>
-                    <form onSubmit={addGroupChecklistItem} className="group-task-form"><input value={groupChecklistInput} onChange={event => setGroupChecklistInput(event.target.value)} placeholder="Add a group task" maxLength={140} /><button type="submit" className="button button-primary">Add Task</button><button type="button" className="button button-secondary" onClick={() => saveGroupChecklist(groupChecklist.filter(task => task.createdBy !== currentUser))}>Clear My Tasks</button></form>
-                    <p className="group-study-note">You can check off anyone’s task. Only its creator can remove it.</p>
-                    {renderChecklistItems(groupChecklist, saveGroupChecklist, 'Group Checklist', { groupScoped: true })}
-                  </section>
-
                   <section aria-label="Group Polls" className="group-study-card">
                     <div className="group-study-card-heading"><div><div className="eyebrow">QUICK GROUP VOTE</div><h2>Create Poll</h2></div></div>
                     <form onSubmit={createGroupPoll} className="poll-create-form">
@@ -942,7 +1225,7 @@ export default function App() {
                 <div className="eyebrow">LOCAL PEER LEARNING</div>
                 <h2 style={{ margin: '8px 0', color: '#111827' }}>Group Chat &amp; Files</h2>
                 <p style={{ color: '#475569' }}>Create a group, chat, share files, and send voice notes.</p>
-                <GroupActions onJoined={setActiveGroup} />
+                <GroupActions onJoined={setActiveGroup} allowJoin={isLocalNetwork} networkNotice={QR_NETWORK_NOTICE} />
               </section>
             ) : (
               <>

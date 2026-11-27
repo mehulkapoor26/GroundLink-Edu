@@ -7,12 +7,14 @@ const router = Router();
 router.post('/createSession', async (req, res, next) => {
   try {
     const title = String(req.body?.title || req.body?.name || 'Attendance Session').trim().slice(0, 80);
+    const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
     const groupCode = String(req.body?.groupCode || '').trim().toUpperCase();
     const sessionCode = randomBytes(3).toString('hex').toUpperCase();
     const session = {
       id: randomBytes(6).toString('hex'),
       sessionCode,
       title,
+      subjectName,
       groupCode,
       status: 'open',
       createdAt: new Date().toISOString(),
@@ -55,6 +57,7 @@ async function handleCheckIn(req, res, next) {
         memberName,
         name: memberName,
         rollNumber: rollOrId,
+        subjectName: session.subjectName || '',
         checkedInAt: new Date().toISOString(),
       };
       if (existingIdx >= 0) session.attendees[existingIdx] = entry;
@@ -70,6 +73,13 @@ async function handleCheckIn(req, res, next) {
 
 router.post('/checkIn', handleCheckIn);
 router.post('/checkin', handleCheckIn);
+
+router.get('/sessions', async (_req, res, next) => {
+  try {
+    const store = await getStore();
+    res.json((store.attendanceSessions || []).filter(session => session.status !== 'closed'));
+  } catch (e) { next(e); }
+});
 
 router.get('/attendees/:sessionId', async (req, res, next) => {
   try {

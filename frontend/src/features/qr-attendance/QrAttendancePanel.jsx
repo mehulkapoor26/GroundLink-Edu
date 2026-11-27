@@ -15,7 +15,7 @@ function loadSavedState() {
   }
 }
 
-export default function QrAttendancePanel({ group }) {
+export default function QrAttendancePanel({ group, role = 'Student', isLocalNetwork = true }) {
   const saved = loadSavedState();
   const params = new URLSearchParams(window.location.search);
   const urlAttendanceCode = (params.get("attendance") || "").trim().toUpperCase();
@@ -24,8 +24,10 @@ export default function QrAttendancePanel({ group }) {
   const [groupId, setGroupId] = useState(() =>
     group?.id ? String(group.id) : urlGroupId || saved?.groupId || "1"
   );
-  const [title, setTitle] = useState(() => saved?.title || "Hackathon Sync");
+  const [title, setTitle] = useState(() => saved?.title || "Class Check-In");
+  const [subjectName, setSubjectName] = useState(() => saved?.subjectName || saved?.session?.subjectName || "");
   const [session, setSession] = useState(() => saved?.session || null);
+  const [activeSessions, setActiveSessions] = useState(() => saved?.session && saved.session.isActive !== false && saved.session.status !== 'closed' ? [saved.session] : []);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [qrTargetUrl, setQrTargetUrl] = useState("");
 
@@ -37,6 +39,7 @@ export default function QrAttendancePanel({ group }) {
 
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(false);
+  const canCreateSession = role === 'Teacher' || role === 'Dean';
 
   useEffect(() => {
     if (group?.id) {
@@ -64,6 +67,7 @@ export default function QrAttendancePanel({ group }) {
         JSON.stringify({
           groupId,
           title,
+          subjectName,
           session,
           sessionCode,
           attendees,
@@ -72,7 +76,23 @@ export default function QrAttendancePanel({ group }) {
     } catch {
       // Ignore storage errors in restricted browser contexts
     }
-  }, [groupId, title, session, sessionCode, attendees]);
+  }, [groupId, title, subjectName, session, sessionCode, attendees]);
+
+  useEffect(() => {
+    if (!isLocalNetwork) return;
+    let mounted = true;
+    fetch(`${API_BASE}/attendance/sessions`).then(response => response.ok ? response.json() : []).then(sessions => {
+      if (!mounted || !Array.isArray(sessions)) return;
+      setActiveSessions(sessions.filter(item => item.status !== 'closed').map(item => ({ ...item, isActive: true, sessionCode: item.sessionCode })));
+    }).catch(() => { /* The local session remains available from this device. */ });
+    return () => { mounted = false; };
+  }, [isLocalNetwork]);
+
+  useEffect(() => {
+    if (!urlAttendanceCode) return;
+    const matchingSession = activeSessions.find(item => item.sessionCode === urlAttendanceCode);
+    if (matchingSession) selectSession(matchingSession);
+  }, [activeSessions, urlAttendanceCode]);
 
   useEffect(() => {
     if (!session?.sessionCode) {
@@ -99,9 +119,11 @@ export default function QrAttendancePanel({ group }) {
 
   async function handleCreateSession(e) {
     e.preventDefault();
+    if (!canCreateSession) return;
     const cleanTitle = title.trim();
-    if (!cleanTitle) {
-      setStatus({ type: "error", text: "Please enter a session title." });
+    const cleanSubject = subjectName.trim();
+    if (!cleanTitle || !cleanSubject) {
+      setStatus({ type: "error", text: "Enter a session name and subject." });
       return;
     }
 
@@ -114,11 +136,15 @@ export default function QrAttendancePanel({ group }) {
         body: JSON.stringify({
           groupId: Number(groupId) || 1,
           title: cleanTitle,
+          subjectName: cleanSubject,
+          groupCode: group?.code || '',
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setSession(data);
+      setSubjectName(data.subjectName || cleanSubject);
+      setActiveSessions(current => [data, ...current.filter(item => item.sessionCode !== data.sessionCode)]);
       setSessionCode(data.sessionCode || "");
       setAttendees([]);
       setStatus({
@@ -131,10 +157,13 @@ export default function QrAttendancePanel({ group }) {
         id: Date.now(),
         groupId: Number(groupId) || 1,
         title: cleanTitle,
+        subjectName: cleanSubject,
         sessionCode: generatedCode,
         isActive: true,
       };
       setSession(localSession);
+      setSubjectName(cleanSubject);
+      setActiveSessions(current => [localSession, ...current]);
       setSessionCode(generatedCode);
       setAttendees([]);
       setStatus({
@@ -187,9 +216,11 @@ export default function QrAttendancePanel({ group }) {
         {
           id: record.id || Date.now(),
           memberName: record.memberName || name,
+          subjectName: record.subjectName || session?.subjectName || activeSessions.find(item => item.sessionCode === code)?.subjectName || '',
           checkedInAt: record.checkedInAt || new Date().toISOString(),
         },
       ]);
+      setActiveSessions(current => current.map(item => item.sessionCode === code ? { ...item, attendees: [...(item.attendees || []), { memberName: name, subjectName: item.subjectName, checkedInAt: new Date().toISOString() }] } : item));
       setMemberName("");
       setStatus({ type: "success", text: `${name} checked in!` });
     } catch (err) {
@@ -206,9 +237,11 @@ export default function QrAttendancePanel({ group }) {
         {
           id: Date.now(),
           memberName: name,
+          subjectName: session?.subjectName || activeSessions.find(item => item.sessionCode === code)?.subjectName || '',
           checkedInAt: new Date().toISOString(),
         },
       ]);
+      setActiveSessions(current => current.map(item => item.sessionCode === code ? { ...item, attendees: [...(item.attendees || []), { memberName: name, subjectName: item.subjectName, checkedInAt: new Date().toISOString() }] } : item));
       setMemberName("");
       setStatus({ type: "success", text: `${name} checked in!` });
     } finally {
@@ -238,6 +271,7 @@ export default function QrAttendancePanel({ group }) {
   }
 
   async function handleCloseSession() {
+    if (!canCreateSession) return;
     if (!session?.id) return;
     setLoading(true);
     try {
@@ -250,6 +284,7 @@ export default function QrAttendancePanel({ group }) {
       // Ignore network fallback in local mode
     } finally {
       setSession((prev) => (prev ? { ...prev, isActive: false } : null));
+      setActiveSessions(current => current.filter(item => item.sessionCode !== session.sessionCode));
       setStatus({ type: "success", text: "Attendance session closed." });
       setLoading(false);
     }
@@ -267,6 +302,14 @@ export default function QrAttendancePanel({ group }) {
     } catch {
       // Ignore storage errors
     }
+  }
+
+  function selectSession(item) {
+    setSession(item);
+    setSessionCode(item.sessionCode || '');
+    setSubjectName(item.subjectName || '');
+    setAttendees(item.attendees || []);
+    setStatus(null);
   }
 
   function downloadFile(filename, content, mimeType) {
@@ -296,9 +339,10 @@ export default function QrAttendancePanel({ group }) {
 
     const escapeCsv = (val) => `"${String(val ?? "").replace(/"/g, '""')}"`;
     const rows = [
-      ["Session Title", "Session Code", "Status", "Member Name", "Checked In At"],
+      ["Subject Name", "Session Title", "Session Code", "Status", "Member Name", "Checked In At"],
       ...(attendees.length > 0
         ? attendees.map((item) => [
+            session.subjectName || subjectName,
             session.title,
             session.sessionCode,
             session.isActive === false ? "Closed" : "Active",
@@ -306,6 +350,7 @@ export default function QrAttendancePanel({ group }) {
             item.checkedInAt,
           ])
         : [[
+            session.subjectName || subjectName,
             session.title,
             session.sessionCode,
             session.isActive === false ? "Closed" : "Active",
@@ -355,6 +400,8 @@ export default function QrAttendancePanel({ group }) {
     cursor: "pointer",
   };
 
+  if (!isLocalNetwork) return <section style={{ padding: 20, border: '1px solid #574326', borderRadius: 12, background: '#17130c', color: '#f3e8c8' }}><strong>QR check-in is locked</strong><p style={{ margin: '8px 0 0', fontSize: 12 }}>{'QR attendance and QR group join only work on the same local/offline network.'}</p></section>;
+
   return (
     <section
       style={{
@@ -387,7 +434,7 @@ export default function QrAttendancePanel({ group }) {
           </div>
           <h3 style={{ margin: "4px 0 0", fontSize: 20 }}>Class Check-In</h3>
         </div>
-        {session && (
+        {session && canCreateSession && (
           <button type="button" onClick={handleResetSession} style={secondaryBtnStyle}>
             New / Clear
           </button>
@@ -415,7 +462,9 @@ export default function QrAttendancePanel({ group }) {
         </div>
       )}
 
-      <form onSubmit={handleCreateSession} style={{ marginBottom: 24 }}>
+      {activeSessions.length > 0 && <div style={{ marginBottom: 20, padding: 14, border: '1px solid rgba(255,255,255,0.1)', borderRadius: 10, background: '#131810' }}><strong style={{ fontSize: 14 }}>Active Sessions</strong><div style={{ display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 8, marginTop: 10 }}>{activeSessions.map(item => <button key={item.sessionCode} type="button" onClick={() => selectSession(item)} style={{ padding: 11, border: `1px solid ${session?.sessionCode === item.sessionCode ? '#b7f337' : 'rgba(255,255,255,0.12)'}`, borderRadius: 7, background: '#0f130c', color: '#f4f6f0', textAlign: 'left', cursor: 'pointer' }}><strong>{item.subjectName || 'General Class'}</strong><span style={{ display: 'block', marginTop: 4, color: '#aab4a3', fontSize: 11 }}>{item.title} · {item.sessionCode}</span></button>)}</div></div>}
+
+      {canCreateSession && <form onSubmit={handleCreateSession} style={{ marginBottom: 24 }}>
         <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10, color: "#dce3d5" }}>
           Start a Check-In
         </div>
@@ -431,16 +480,17 @@ export default function QrAttendancePanel({ group }) {
             type="text"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="Session Title"
+            placeholder="Session Name"
             style={{ ...inputStyle, flex: 1, minWidth: 200 }}
           />
+          <input type="text" value={subjectName} onChange={event => setSubjectName(event.target.value)} placeholder="Subject Name (e.g. DBMS)" maxLength={80} style={{ ...inputStyle, flex: 1, minWidth: 200 }} />
           <button type="submit" disabled={loading} style={primaryBtnStyle}>
             Create Session &amp; QR
           </button>
         </div>
-      </form>
+      </form>}
 
-      {session && (
+      {session && (canCreateSession || (session.isActive !== false && session.status !== 'closed')) && (
         <div
           style={{
             background: "#131810",
@@ -459,7 +509,7 @@ export default function QrAttendancePanel({ group }) {
             }}
           >
             <h4 style={{ margin: 0, fontSize: 17 }}>
-              {session.title}{" "}
+              {session.subjectName || subjectName || 'Class'} · {session.title}{" "}
               <span
                 style={{
                   color: session.isActive === false ? "#fca5a5" : "#b7f337",
@@ -510,22 +560,8 @@ export default function QrAttendancePanel({ group }) {
             >
               Refresh List ({attendees.length})
             </button>
-            <button
-              type="button"
-              onClick={handleCloseSession}
-              disabled={loading || session.isActive === false}
-              style={secondaryBtnStyle}
-            >
-              Close Session
-            </button>
-            <button
-              type="button"
-              onClick={handleSaveBothToLaptop}
-              disabled={!session}
-              style={secondaryBtnStyle}
-            >
-              Download Class Report
-            </button>
+            {canCreateSession && <button type="button" onClick={handleCloseSession} disabled={loading || session.isActive === false} style={secondaryBtnStyle}>Close Session</button>}
+            {canCreateSession && <button type="button" onClick={handleSaveBothToLaptop} disabled={!session} style={secondaryBtnStyle}>Download Class Report</button>}
           </div>
 
           <div style={{ marginTop: 16 }}>
@@ -540,7 +576,7 @@ export default function QrAttendancePanel({ group }) {
               <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
                 {attendees.map((item) => (
                   <li key={item.id} style={{ marginBottom: 4, fontSize: 14 }}>
-                    <strong>{item.memberName}</strong>{" "}
+                    <strong>{item.memberName}</strong>{" "}<span style={{ color: '#b7f337', fontSize: 12 }}>{item.subjectName || session.subjectName || subjectName}</span>{" "}
                     <span style={{ color: "#9aa392", fontSize: 12 }}>
                       — {new Date(item.checkedInAt).toLocaleTimeString()}
                     </span>
