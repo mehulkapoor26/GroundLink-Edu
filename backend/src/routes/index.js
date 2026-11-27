@@ -8,9 +8,25 @@ import gnani from './gnani.js';
 import enterprise from './enterprise.js';
 import { getEnterpriseStatus } from '../services/ge-enterprise.js';
 import { getStore } from '../services/storage.js';
+import { networkInterfaces } from 'node:os';
 
 const router = Router();
 router.get('/health', async (_req, res) => res.json({ status: 'ok', service: 'groundlink-api', time: new Date().toISOString(), ...(await getEnterpriseStatus()) }));
+router.get('/network-info', (_req, res) => {
+  const addresses = [];
+  const interfaces = networkInterfaces();
+  const preferred = Object.keys(interfaces).sort((a, b) => {
+    const rank = name => /^(en0|wlan|wi-?fi|wireless)/i.test(name) ? 0 : /^(en|eth)/i.test(name) ? 1 : 2;
+    return rank(a) - rank(b);
+  });
+  for (const name of preferred) for (const entry of interfaces[name] || []) {
+    const address = entry.address;
+    if (entry.internal || !(entry.family === 'IPv4' || entry.family === 4)) continue;
+    if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(address) && !addresses.includes(address)) addresses.push(address);
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json({ addresses, primaryIPv4: addresses[0] || '', backendPort: Number(process.env.PORT || 8000) });
+});
 router.use('/groups', groups);
 router.use('/attendance', attendance);
 router.use('/admin', adminRoutes);

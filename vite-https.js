@@ -11,8 +11,16 @@ const keyPath = resolve(certificateDirectory, 'lan-key.pem');
 const metadataPath = resolve(certificateDirectory, 'lan-cert.json');
 
 export function getLanIPv4() {
-  const entries = networkInterfaces().en0 || [];
-  return entries.find(entry => !entry.internal && (entry.family === 'IPv4' || entry.family === 4))?.address || '';
+  const interfaces = networkInterfaces();
+  const names = Object.keys(interfaces).sort((a, b) => {
+    const rank = name => /^(en0|wlan|wi-?fi|wireless)/i.test(name) ? 0 : /^(en|eth)/i.test(name) ? 1 : 2;
+    return rank(a) - rank(b);
+  });
+  for (const name of names) {
+    const entry = (interfaces[name] || []).find(item => !item.internal && (item.family === 'IPv4' || item.family === 4) && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(item.address));
+    if (entry) return entry.address;
+  }
+  return '';
 }
 
 function lanAddresses() {

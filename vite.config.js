@@ -10,11 +10,14 @@ export default defineConfig(async ({ command }) => ({
   },
   server: {
     host: '0.0.0.0',
+    port: 5173,
+    strictPort: true,
     https: command === 'serve' ? await getLanHttpsOptions() : undefined,
     proxy: {
       '/api': { target: 'http://localhost:8000', changeOrigin: true },
       '/socket.io': { target: 'http://localhost:8000', changeOrigin: true, ws: true }
     }
   },
+  preview: { host: '0.0.0.0', port: 4173, strictPort: true },
   build: { outDir: '../backend/dist', emptyOutDir: true }
 }));

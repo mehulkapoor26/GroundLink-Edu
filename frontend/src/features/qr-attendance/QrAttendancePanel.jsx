@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import QRCode from "qrcode";
-import { getShareOrigin } from '../../utils/shareOrigin.js';
+import { resolveShareOrigin } from '../../utils/shareOrigin.js';
 
 const API_BASE = import.meta.env.VITE_API_URL || "/api";
 const STORAGE_KEY = "groundlink-qr-attendance-state";
@@ -30,6 +30,7 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
   const [activeSessions, setActiveSessions] = useState(() => saved?.session && saved.session.isActive !== false && saved.session.status !== 'closed' ? [saved.session] : []);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [qrTargetUrl, setQrTargetUrl] = useState("");
+  const [copiedQrUrl, setCopiedQrUrl] = useState(false);
 
   const [sessionCode, setSessionCode] = useState(
     () => urlAttendanceCode || saved?.sessionCode || saved?.session?.sessionCode || ""
@@ -100,22 +101,27 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
       setQrTargetUrl("");
       return;
     }
-    const targetUrl = `${getShareOrigin()}/?attendance=${encodeURIComponent(
-      session.sessionCode
-    )}&groupId=${encodeURIComponent(groupId || "1")}`;
-    setQrTargetUrl(targetUrl);
-
-    QRCode.toDataURL(targetUrl, {
-      width: 184,
-      margin: 2,
-      color: {
-        dark: "#0a0d08",
-        light: "#b7f337",
-      },
-    })
-      .then((url) => setQrDataUrl(url))
-      .catch(() => setQrDataUrl(""));
+    let current = true;
+    resolveShareOrigin().then(base => {
+      if (!current) return;
+      const targetUrl = `${base}/?attendance=${encodeURIComponent(session.sessionCode)}&groupId=${encodeURIComponent(groupId || "1")}`;
+      setQrTargetUrl(targetUrl);
+      QRCode.toDataURL(targetUrl, { width: 184, margin: 2, color: { dark: "#0a0d08", light: "#b7f337" } })
+        .then(url => current && setQrDataUrl(url))
+        .catch(() => current && setQrDataUrl(""));
+    }).catch(() => { if (current) { setQrTargetUrl(''); setQrDataUrl(''); } });
+    return () => { current = false; };
   }, [session?.sessionCode, groupId]);
+
+  async function copyQrTarget() {
+    if (!qrTargetUrl) return;
+    try { await navigator.clipboard.writeText(qrTargetUrl); }
+    catch {
+      const field = document.querySelector('[data-attendance-qr-url]');
+      field?.focus(); field?.select(); document.execCommand?.('copy');
+    }
+    setCopiedQrUrl(true); window.setTimeout(() => setCopiedQrUrl(false), 1500);
+  }
 
   async function handleCreateSession(e) {
     e.preventDefault();
@@ -400,7 +406,7 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
     cursor: "pointer",
   };
 
-  if (!isLocalNetwork) return <section style={{ padding: 20, border: '1px solid #574326', borderRadius: 12, background: '#17130c', color: '#f3e8c8' }}><strong>QR check-in is locked</strong><p style={{ margin: '8px 0 0', fontSize: 12 }}>{'QR attendance and QR group join only work on the same local/offline network.'}</p></section>;
+  if (!isLocalNetwork) return <section style={{ padding: 20, border: '1px solid #574326', borderRadius: 12, background: '#17130c', color: '#f3e8c8' }}><strong>QR check-in is locked</strong><p style={{ margin: '8px 0 0', fontSize: 12 }}>QR attendance and QR group join only work on the same local/offline network.</p><p style={{ margin: '8px 0 0', fontSize: 12 }}>Make sure both devices are on the same hotspot or local Wi-Fi without client isolation, and open {qrTargetUrl || 'the host LAN address and port'}.</p>{qrTargetUrl && <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}><input data-attendance-qr-url readOnly value={qrTargetUrl} onFocus={event => event.target.select()} aria-label="Attendance URL" style={{ minWidth: 240, flex: '1 1 300px', padding: 8 }}/><button type="button" onClick={copyQrTarget}>{copiedQrUrl ? 'Copied' : 'Copy URL'}</button></div>}</section>;
 
   return (
     <section
@@ -544,10 +550,12 @@ export default function QrAttendancePanel({ group, role = 'Student', isLocalNetw
                 style={{ borderRadius: 10, display: "block" }}
               />
               {qrTargetUrl && (
-                <div style={{ marginTop: 6, fontSize: 12, color: "#9aa392", wordBreak: "break-all" }}>
-                  Scan link: {qrTargetUrl}
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 7, marginTop: 8, alignItems: 'center' }}>
+                  <input data-attendance-qr-url readOnly value={qrTargetUrl} onFocus={event => event.target.select()} aria-label="Attendance URL" style={{ minWidth: 0, padding: 7, borderRadius: 5, border: '1px solid #39443a', background: '#090e0a', color: '#dce4dc', fontSize: 10 }}/>
+                  <button type="button" className="button button-secondary" onClick={copyQrTarget}>{copiedQrUrl ? 'Copied' : 'Copy URL'}</button>
                 </div>
               )}
+              <p style={{ margin: '7px 0 0', fontSize: 11, color: '#9aa392', wordBreak: 'break-word' }}>Make sure both devices are on the same hotspot or local Wi-Fi without client isolation, and open {qrTargetUrl || 'the host LAN address and port'}.</p>
             </div>
           )}
 
